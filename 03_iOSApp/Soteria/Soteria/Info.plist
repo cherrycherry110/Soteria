@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>bluetooth-central</string>
+	</array>
+	<key>NSCameraUsageDescription</key>
+	<string>Survey mode uses the camera to track your movement through the site so victim positions can be mapped precisely. No photos or video are stored.</string>
+	<key>NSMotionUsageDescription</key>
+	<string>Survey mode uses step counting as a fallback to track your movement when camera tracking is unavailable.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>Location orients the survey map to north and geo-stamps the survey origin for handoff reports. It is never used to locate victims.</string>
+</dict>
+</plist>

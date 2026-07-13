@@ -1,0 +1,928 @@
+//
+//  SurveyEngine.swift
+//  Soteria
+//
+//  Survey mode: turns the rescuer's own movement into a measuring instrument.
+//  While the operator walks the site, the engine tracks the phone's position
+//  in meters and records every band's direct (hop-0) RSSI against the
+//  position it was heard from. BandLocator then fits each band's position
+//  from how the signal CHANGED along the walk — the "moving anchor" trick
+//  that makes fluctuating RSSI usable.
+//
+//  Pose sources, best-first:
+//  - ARKit world tracking (camera + IMU, ~cm-dm accuracy indoors, no GPS
+//    needed). Run headless — no AR view; the camera just watches the world.
+//    Raw accelerometer dead-reckoning was rejected outright: double
+//    integration drifts meters within seconds. ARKit is the fix iOS ships.
+//  - Pedometer + compass dead reckoning as the fallback (camera denied,
+//    darkness/dust, no ARKit support): ~1–2 % of walked distance drift.
+//    Coarse, but the solver's uncertainty ellipses stay honest about it.
+//  - CoreLocation on the side, NOT for finding people (3–5 m at best):
+//    it only orients the map (north) and geo-stamps the survey origin for
+//    the export report / handoff.
+//
+//  Foreground-only by design: ARKit pauses in the background, and a resumed
+//  session gets a NEW arbitrary origin that would silently misalign with the
+//  recorded samples. Ending a survey freezes the results; a new survey
+//  starts a fresh frame.
+//
+
+import Foundation
+import SwiftUI
+import Combine
+import ARKit
+import CoreMotion
+import CoreLocation
+
+@MainActor
+final class SurveyEngine: NSObject, ObservableObject {
+
+    enum Phase { case idle, running, ended }
+    enum PoseQuality {
+        case arGood       // ARKit tracking normal
+        case arLimited    // ARKit initializing / low light / fast motion
+        case pedometer    // step + compass dead reckoning
+        case none         // no usable motion source
+
+        var label: String {
+            switch self {
+            case .arGood:    return "Precise tracking"
+            case .arLimited: return "Limited tracking — move slowly"
+            case .pedometer: return "Step tracking (coarse)"
+            case .none:      return "No motion tracking"
+            }
+        }
+        var symbol: String {
+            switch self {
+            case .arGood:    return "location.viewfinder"
+            case .arLimited: return "exclamationmark.arrow.circlepath"
+            case .pedometer: return "figure.walk"
+            case .none:      return "location.slash"
+            }
+        }
+    }
+
+    @Published private(set) var phase: Phase = .idle
+    @Published private(set) var poseQuality: PoseQuality = .none
+    @Published private(set) var phonePosition = CGPoint.zero      // meters, survey frame
+    @Published private(set) var phoneHeading: CGFloat?            // radians, math convention
+    @Published private(set) var trail: [CGPoint] = []             // thinned walk path
+    @Published private(set) var estimates: [String: BandLocationEstimate] = [:]
+    // A marker reaches the map only after a DIRECT solve has accumulated
+    // enough independent positions and its 95% region is acceptably bounded.
+    // Qualification is latched so a localized person does not disappear when
+    // their band subsequently dies; movement/frame-break logic can still
+    // remove the underlying estimate when its coordinates are no longer safe.
+    @Published private(set) var localizedIDs: Set<String> = []
+    // Bands heard directly during the survey that don't have a solve yet
+    // (too few samples / not enough walked diversity).
+    @Published private(set) var pendingBands: [String] = []
+    // Bands whose fresh signal stopped matching their located fix — they
+    // probably MOVED. Their stale fix is dropped and they re-acquire from
+    // recent data; this set drives the operator hint meanwhile.
+    @Published private(set) var relocating: Set<String> = []
+    // Map-frame direction of true north (radians, math convention), once the
+    // compass has spoken. Drawing-only — the solver never uses it.
+    @Published private(set) var northAngle: CGFloat?
+    // Best GPS fix for the survey ORIGIN (map 0,0) — export/report only.
+    @Published private(set) var originGPS: CLLocation?
+    // When the running survey started — drives the status-bar elapsed clock,
+    // which equals the raw log's "t" column (film the screen → the video
+    // stitches to the log by that timer).
+    @Published private(set) var startedAt: Date?
+
+    /// Raw survey recorder (JSONL): every packet, pose, and solver verdict.
+    /// Always on while a survey runs; exported as "Collected map data" from
+    /// the main share button. Exists so a real walk can be replayed offline against the
+    /// solver — thresholds tuned from evidence, not guesses.
+    let debugLog = SurveyLog()
+
+    /// Peak-signal position on the trail per band — the "it was loudest HERE"
+    /// fallback cue for bands the solver can't place yet.
+    private(set) var peakOnTrail: [String: CGPoint] = [:]
+
+    // MARK: Internals
+
+    private enum Mode { case ar, pedometer }
+    private var mode: Mode = .ar
+
+    private var arSession: ARSession?
+    private let pedometer = CMPedometer()
+    private let motionManager = CMMotionManager()
+    private var locationManager: CLLocationManager?
+
+    private weak var scanner: BLEScanner?
+    private var poseTask: Task<Void, Never>?
+    private var solveTask: Task<Void, Never>?
+    private var solving = false
+
+    private var poseValid = false
+    private var lastPedometerDistance: Double = 0
+    private var compassRadians: CGFloat?      // CW from north, for PDR stepping
+
+    // Short pose history so each RSSI packet can be paired with the phone
+    // position at its ARRIVAL time instead of the freshest 10 Hz poll — at
+    // walking speed the poll gap alone misplaces a sample by up to ~0.15 m,
+    // the same order as the sample spacing.
+    private var poseHistory: [(t: TimeInterval, pos: CGPoint)] = []
+    private var phoneAltitude: CGFloat = 0    // AR height above session origin (log-only)
+    private var phonePitch: CGFloat = 0       // camera look pitch, rad (log-only)
+    private var frameBrokeAt: Date?           // last ARKit frame-jump reset
+
+    // The trail is nearly one-dimensional — almost no cross-track signal
+    // information, the geometry that breeds mirror ambiguity. Drives a
+    // proactive "add a perpendicular leg" hint (recomputed per solve pass).
+    @Published private(set) var trailIsStraight = false
+
+    private var samples: [String: [LocatorSample]] = [:]
+    private var lastSamplePos: [String: CGPoint] = [:]
+    private var lastSampleAt: [String: Date] = [:]
+    private var lastSampleWeight: [String: CGFloat] = [:]   // merge count of the newest sample
+    private var mismatchStreak: [String: Int] = [:]         // consecutive solves flagging movement
+    private var firstSampleAt: [String: Date] = [:]         // per-band evidence age (movement gate)
+    private var dirty = Set<String>()
+
+    /// Bands whose recent signal persistently disagrees with their estimate
+    /// but whose recent-only fix AGREES with the full fit — the "moved and
+    /// the fit already absorbed it" signature (or heavy shadowing). Nothing
+    /// is relocated automatically; the operator gets a verify hint. Entries
+    /// expire after `signalShiftedTTL`.
+    @Published private(set) var signalShifted: Set<String> = []
+    private var signalShiftedAt: [String: Date] = [:]
+
+    // Smoothed live level per band for the peak marker + warmer/colder trend.
+    private var rssiEMA: [String: CGFloat] = [:]
+    private var peakEMA: [String: CGFloat] = [:]
+    private var trendLog: [String: [(at: Date, ema: CGFloat)]] = [:]
+
+    /// New direct samples are APPENDED only once the phone moved this far.
+    /// While stationary, readings are instead MERGED into the newest sample
+    /// (capped running mean, every maxSampleGap): one vantage point carries
+    /// one sample's worth of position information no matter how long the
+    /// phone camps on it. Time-based appends used to let a resting phone
+    /// slowly outvote the walked geometry — ellipses drifted and inflated
+    /// while the phone lay still in the next room.
+    private static let minSampleSpacing: CGFloat = 0.3
+    private static let maxSampleGap: TimeInterval = 2
+    private static let stationaryMergeCap: CGFloat = 8
+    /// Newest-samples window used to CONFIRM a suspected band move by
+    /// solving it alone (~9 m of walk at the append spacing).
+    private static let confirmWindow = 30
+    /// Movement checks only engage once a band's evidence is this old: young
+    /// fits legitimately converge fast, so their newest samples "disagree"
+    /// constantly — on replay every band flooded false movement hints in its
+    /// first two minutes without this gate. (Pairs with the ≥ 30-sample gate
+    /// inside BandLocator.)
+    private static let moveDetectMinAge: TimeInterval = 120
+    /// Sustained-mismatch streak that turns into a "verify this band" hint
+    /// when the recent-only fix AGREES with the full fit. Chosen on replay:
+    /// the 2026-07-13 moved band hinted twice within 25 s of its move, while
+    /// the 15 static band-cases produced 4 isolated hints total.
+    private static let signalShiftHintStreak = 3
+    private static let signalShiftedTTL: TimeInterval = 30
+    /// Display smoothing for solver output (per ~1.5 s solve, ≈5 s time
+    /// constant). The raw posterior bounces ±0.5 m and its σ breathes as the
+    /// (P0, n) fit settles — motion that carries no information and erodes
+    /// trust in the map. The RAW solves still go to the debug log; only what
+    /// the operator sees is filtered. Snap (no blend) on big jumps — those
+    /// are relocations, and lagging them would be worse than bouncing.
+    private static let estimateSmoothing: CGFloat = 0.35
+    private static let smoothingSnapDistance: CGFloat = 3
+    private static let trailSpacing: CGFloat = 0.3
+    private static let solveInterval: TimeInterval = 1.5
+    private static let localizationMinSamples = 12
+    private static let localizationMax95Radius: CGFloat = 20
+
+    var localizedEstimates: [String: BandLocationEstimate] {
+        estimates.filter { localizedIDs.contains($0.key) }
+    }
+
+    func isReliablyLocalized(_ estimate: BandLocationEstimate) -> Bool {
+        !estimate.viaMesh
+            && !estimate.isAmbiguous
+            && estimate.sampleCount >= Self.localizationMinSamples
+            && estimate.confidenceRadius <= Self.localizationMax95Radius
+    }
+
+    // MARK: Lifecycle
+
+    func start(scanner: BLEScanner) {
+        guard phase != .running else { return }
+        resetData()
+        self.scanner = scanner
+        phase = .running
+        startedAt = Date()
+        debugLog.begin(mode: ARWorldTrackingConfiguration.isSupported ? "ar" : "pedometer")
+
+        // Hop-0 raw RSSI straight from the advert stream. Relayed packets are
+        // deliberately absent from this hook: their RSSI measures the nearest
+        // relay, not the victim, and would poison the solve.
+        scanner.directSampleHandler = { [weak self] id, rssi, stamp in
+            self?.ingest(bandID: id, rssi: rssi, at: stamp)
+        }
+
+        if ARWorldTrackingConfiguration.isSupported {
+            startAR()
+        } else {
+            startPedometer()
+        }
+        startLocation()
+
+        poseTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 100_000_000)   // 10 Hz
+                guard let self, self.phase == .running else { continue }
+                self.pollARPose()
+            }
+        }
+        solveTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: UInt64(Self.solveInterval * 1_000_000_000))
+                guard let self, self.phase == .running else { continue }
+                await self.solvePass()
+            }
+        }
+    }
+
+    /// Freeze the survey: sensors off, results stay on screen/exportable.
+    func end() {
+        guard phase == .running else { return }
+        debugLog.event("survey-end")
+        phase = .ended
+        stopSensors()
+    }
+
+    /// Leave survey results entirely (back to the live mesh map).
+    func clear() {
+        stopSensors()
+        resetData()
+        phase = .idle
+    }
+
+    private func stopSensors() {
+        poseTask?.cancel(); poseTask = nil
+        solveTask?.cancel(); solveTask = nil
+        scanner?.directSampleHandler = nil
+        arSession?.pause(); arSession = nil
+        pedometer.stopUpdates()
+        motionManager.stopDeviceMotionUpdates()
+        locationManager?.stopUpdatingLocation()
+        locationManager?.stopUpdatingHeading()
+        locationManager = nil
+    }
+
+    private func resetData() {
+        poseQuality = .none
+        phonePosition = .zero
+        phoneHeading = nil
+        trail = []
+        estimates = [:]
+        localizedIDs = []
+        pendingBands = []
+        northAngle = nil
+        originGPS = nil
+        peakOnTrail = [:]
+        relocating = []
+        startedAt = nil
+        samples = [:]; lastSamplePos = [:]; lastSampleAt = [:]
+        lastSampleWeight = [:]; mismatchStreak = [:]
+        firstSampleAt = [:]; signalShifted = []; signalShiftedAt = [:]
+        dirty = []
+        rssiEMA = [:]; peakEMA = [:]; trendLog = [:]
+        poseValid = false
+        lastPedometerDistance = 0
+        compassRadians = nil
+        poseHistory = []
+        phoneAltitude = 0
+        phonePitch = 0
+        frameBrokeAt = nil
+        trailIsStraight = false
+    }
+
+    // MARK: ARKit pose (primary)
+
+    private func startAR() {
+        mode = .ar
+        let session = ARSession()
+        session.delegate = self       // errors only; pose is polled
+        let config = ARWorldTrackingConfiguration()
+        // .gravity: y is up, the x-z plane is horizontal, origin/heading are
+        // wherever the survey started — a self-consistent local frame is all
+        // the solver needs. (.gravityAndHeading would tie the frame to the
+        // compass, which is exactly the jittery sensor we DON'T want inside
+        // the geometry; north stays a display-only overlay.)
+        config.worldAlignment = .gravity
+        config.isLightEstimationEnabled = false
+        session.run(config)
+        arSession = session
+        poseQuality = .arLimited      // until tracking reports normal
+    }
+
+    /// 10 Hz poll instead of the 60 Hz frame delegate: survey geometry
+    /// doesn't need frame-rate poses, and polling keeps every touch of
+    /// engine state on the main actor with no delegate-queue gymnastics.
+    private func pollARPose() {
+        guard mode == .ar, let frame = arSession?.currentFrame else { return }
+        switch frame.camera.trackingState {
+        case .normal:
+            poseQuality = .arGood
+            poseValid = true
+        case .limited(let reason):
+            // Keep using the pose — ARKit still outputs its best estimate —
+            // but tell the operator the confidence dropped. Exception:
+            // RELOCALIZING poses are exactly the ones about to snap into a
+            // different frame, so sample intake pauses until it resolves
+            // (the pose keeps being read below so the frame-jump detector
+            // sees the snap when it comes).
+            poseQuality = .arLimited
+            poseValid = reason != .relocalizing
+        case .notAvailable:
+            poseQuality = .arLimited
+            poseValid = false
+            return
+        }
+        let t = frame.camera.transform
+        // Map frame: x = AR world x, y = −(AR world z) — the horizontal
+        // plane of the gravity-aligned session, "forward at start" up.
+        let pos = CGPoint(x: CGFloat(t.columns.3.x), y: CGFloat(-t.columns.3.z))
+        // Height + camera pitch ride along into the debug log only (depth and
+        // body-shadowing analysis on replayed walks); the solver stays 2-D.
+        phoneAltitude = CGFloat(t.columns.3.y)
+        // The camera looks along its −z axis; project onto the map plane.
+        let fx = CGFloat(-t.columns.2.x)
+        let fy = CGFloat(t.columns.2.z)
+        phonePitch = asin(max(-1, min(1, CGFloat(-t.columns.2.y))))
+        if fx * fx + fy * fy > 0.05 {   // camera not pointing straight down
+            phoneHeading = atan2(fy, fx)
+        }
+        updatePosition(pos)
+    }
+
+    // MARK: Pedometer fallback
+
+    private func startPedometer() {
+        mode = .pedometer
+        guard CMPedometer.isDistanceAvailable() else {
+            poseQuality = .none
+            return
+        }
+        poseQuality = .pedometer
+        poseValid = true
+
+        // Frame continuity: the AR survey frame's axes are arbitrary
+        // ("forward at start"), while compass headings are north-referenced.
+        // If AR already ran and learned where north lies in ITS frame
+        // (northAngle, kept live for the north arrow), pedometer steps are
+        // rotated into that same frame — otherwise a mid-survey fallback
+        // would march the trail off at an arbitrary angle to everything
+        // already recorded. A pedometer-only survey defaults to +y = north.
+        if northAngle == nil { northAngle = .pi / 2 }
+
+        // Fused compass heading for the step direction. The magnetometer near
+        // rebar is exactly why this is the FALLBACK, not the primary.
+        if motionManager.isDeviceMotionAvailable {
+            motionManager.deviceMotionUpdateInterval = 0.2
+            motionManager.startDeviceMotionUpdates(using: .xMagneticNorthZVertical,
+                                                   to: .main) { [weak self] motion, _ in
+                guard let self, let motion else { return }
+                // Yaw is CCW about up from magnetic north; compass-style
+                // heading (CW from north) is its negation.
+                let heading = CGFloat(-motion.attitude.yaw)
+                self.compassRadians = heading
+                // Walking at compass heading h = the map direction h CW from
+                // wherever north points in the survey frame.
+                self.phoneHeading = (self.northAngle ?? .pi / 2) - heading
+                self.phonePitch = CGFloat(motion.attitude.pitch)
+            }
+        }
+
+        pedometer.startUpdates(from: Date()) { [weak self] data, error in
+            guard let data, error == nil else { return }
+            let distance = data.distance?.doubleValue ?? 0
+            Task { @MainActor [weak self] in
+                guard let self, self.phase == .running, self.mode == .pedometer else { return }
+                let step = CGFloat(distance - self.lastPedometerDistance)
+                self.lastPedometerDistance = distance
+                guard step > 0, let heading = self.compassRadians else { return }
+                let theta = (self.northAngle ?? .pi / 2) - heading
+                let next = CGPoint(x: self.phonePosition.x + step * cos(theta),
+                                   y: self.phonePosition.y + step * sin(theta))
+                self.updatePosition(next)
+            }
+        }
+    }
+
+    // MARK: Common pose plumbing
+
+    private var poseQualityTag: String {
+        switch poseQuality {
+        case .arGood: return "ar"
+        case .arLimited: return "ar-limited"
+        case .pedometer: return "pdr"
+        case .none: return "none"
+        }
+    }
+
+    private func updatePosition(_ pos: CGPoint) {
+        let now = Date().timeIntervalSinceReferenceDate
+        // A physically impossible hop between consecutive poses is ARKit
+        // RELOCALIZING into a different coordinate frame — everything
+        // recorded before the snap no longer shares axes with what comes
+        // after, and mixing the two would place bands with meters of silent
+        // bias. Honesty over continuity: reset the band evidence.
+        if let last = poseHistory.last, now - last.t < 0.5 {
+            let d = hypot(pos.x - last.pos.x, pos.y - last.pos.y)
+            if d > 2, d / CGFloat(now - last.t) > 8 {   // > 8 m/s: nobody walks that
+                frameBreak(distance: d)
+            }
+        }
+        poseHistory.append((now, pos))
+        if poseHistory.count > 64 { poseHistory.removeFirst(poseHistory.count - 64) }
+        phonePosition = pos
+        debugLog.pose(x: pos.x, y: pos.y, z: phoneAltitude, heading: phoneHeading,
+                      pitch: phonePitch, quality: poseQualityTag)
+        if let last = trail.last {
+            if hypot(pos.x - last.x, pos.y - last.y) >= Self.trailSpacing {
+                trail.append(pos)
+                if trail.count > 3000 {
+                    // Decimate the oldest half; shape survives, memory doesn't grow.
+                    let head = stride(from: 0, to: 1500, by: 2).map { trail[$0] }
+                    trail = head + trail[1500...]
+                }
+            }
+        } else {
+            trail.append(pos)
+        }
+    }
+
+    /// ARKit relocalized into a different frame mid-survey. Old samples, the
+    /// trail, and the peak markers all carry coordinates that no longer mean
+    /// anything — clear them so the solver restarts from consistent evidence.
+    /// (Identity/vitals state is untouched; only survey geometry resets.)
+    private func frameBreak(distance: CGFloat) {
+        debugLog.event("frame-jump", detail: String(format: "%.1f m", distance))
+        samples = [:]; lastSamplePos = [:]; lastSampleAt = [:]
+        lastSampleWeight = [:]; mismatchStreak = [:]
+        firstSampleAt = [:]; signalShifted = []; signalShiftedAt = [:]
+        estimates = [:]; localizedIDs = []; relocating = []; pendingBands = []
+        peakEMA = [:]; peakOnTrail = [:]
+        dirty = []
+        trail = []
+        poseHistory = []
+        frameBrokeAt = Date()
+    }
+
+    /// Phone position at a packet's ARRIVAL time, interpolated from the pose
+    /// history (clamped to its ends). Pairing packets with the freshest poll
+    /// instead (v4.0–v4.3) misplaced samples by up to the poll gap.
+    private func position(at stamp: Date) -> CGPoint {
+        guard let last = poseHistory.last else { return phonePosition }
+        let t = stamp.timeIntervalSinceReferenceDate
+        if t >= last.t { return last.pos }
+        var previous = poseHistory[0]
+        if t <= previous.t { return previous.pos }
+        for entry in poseHistory {
+            if entry.t >= t {
+                let dt = entry.t - previous.t
+                guard dt > 0 else { return entry.pos }
+                let f = CGFloat((t - previous.t) / dt)
+                return CGPoint(x: previous.pos.x + f * (entry.pos.x - previous.pos.x),
+                               y: previous.pos.y + f * (entry.pos.y - previous.pos.y))
+            }
+            previous = entry
+        }
+        return last.pos
+    }
+
+    // MARK: Location (north + geo origin only)
+
+    private func startLocation() {
+        let manager = CLLocationManager()
+        manager.delegate = self
+        manager.desiredAccuracy = kCLLocationAccuracyBest
+        manager.requestWhenInUseAuthorization()
+        manager.startUpdatingLocation()
+        manager.startUpdatingHeading()
+        locationManager = manager
+    }
+
+    // MARK: Sample intake
+
+    private func ingest(bandID: String, rssi: Int, at stamp: Date) {
+        guard phase == .running, rssi != 127 else { return }
+        // Freshen the pose before pairing: the 10 Hz poll can be ~100 ms
+        // stale, and ARKit's currentFrame is free to read.
+        if mode == .ar { pollARPose() }
+        let latencyMs = Int(Date().timeIntervalSince(stamp) * 1000)
+        guard poseValid else {
+            debugLog.packet(band: bandID, rssi: rssi,
+                            x: phonePosition.x, y: phonePosition.y, z: phoneAltitude,
+                            action: "no-pose", latencyMs: latencyMs)
+            return
+        }
+        let now = Date()
+        let pos = position(at: stamp)
+
+        // Live smoothing for the peak marker and the warmer/colder trend —
+        // updated on EVERY packet (unlike the solver buffer) so the trend
+        // reacts within a second.
+        let ema = (rssiEMA[bandID] ?? CGFloat(rssi)) * 0.75 + CGFloat(rssi) * 0.25
+        rssiEMA[bandID] = ema
+        if ema > (peakEMA[bandID] ?? -1000) {
+            peakEMA[bandID] = ema
+            peakOnTrail[bandID] = pos
+        }
+        var log = trendLog[bandID] ?? []
+        log.append((now, ema))
+        while let first = log.first, now.timeIntervalSince(first.at) > 12 { log.removeFirst() }
+        trendLog[bandID] = log
+
+        // Solver buffer: spatially thinned. Moved → append a new sample;
+        // stationary → merge into the newest one (see minSampleSpacing note).
+        let movedEnough = lastSamplePos[bandID].map {
+            hypot(pos.x - $0.x, pos.y - $0.y) >= Self.minSampleSpacing
+        } ?? true
+        let waitedEnough = lastSampleAt[bandID].map {
+            now.timeIntervalSince($0) >= Self.maxSampleGap
+        } ?? true
+
+        if movedEnough {
+            debugLog.packet(band: bandID, rssi: rssi, x: pos.x, y: pos.y, z: phoneAltitude,
+                            action: "append", latencyMs: latencyMs)
+            if firstSampleAt[bandID] == nil { firstSampleAt[bandID] = now }
+            lastSamplePos[bandID] = pos
+            lastSampleAt[bandID] = now
+            lastSampleWeight[bandID] = 1
+            var buf = samples[bandID] ?? []
+            buf.append(LocatorSample(x: pos.x, y: pos.y, rssi: CGFloat(rssi)))
+            if buf.count > 1200 {
+                // Halve the density of the oldest stretch — early-walk geometry
+                // stays represented without unbounded growth.
+                let head = stride(from: 0, to: 800, by: 2).map { buf[$0] }
+                buf = head + buf[800...]
+            }
+            samples[bandID] = buf
+            dirty.insert(bandID)
+        } else if waitedEnough, var buf = samples[bandID], !buf.isEmpty {
+            // Capped running mean: converges to the local average but stays
+            // responsive if the signal genuinely changes (band moving).
+            debugLog.packet(band: bandID, rssi: rssi, x: pos.x, y: pos.y, z: phoneAltitude,
+                            action: "merge", latencyMs: latencyMs)
+            lastSampleAt[bandID] = now
+            let w = min(Self.stationaryMergeCap, lastSampleWeight[bandID] ?? 1)
+            let last = buf[buf.count - 1]
+            buf[buf.count - 1] = LocatorSample(x: last.x, y: last.y,
+                                               rssi: (last.rssi * w + CGFloat(rssi)) / (w + 1))
+            lastSampleWeight[bandID] = w + 1
+            samples[bandID] = buf
+            dirty.insert(bandID)
+        } else {
+            debugLog.packet(band: bandID, rssi: rssi, x: pos.x, y: pos.y, z: phoneAltitude,
+                            action: "hold", latencyMs: latencyMs)
+        }
+    }
+
+    /// Warmer/colder trend for one band: EMA now minus EMA ~5 s ago, in dB.
+    /// Positive = walking toward it. Nil when the band is quiet.
+    func rssiTrend(for bandID: String) -> (bars: Int, deltaDb: CGFloat)? {
+        guard let log = trendLog[bandID], let last = log.last,
+              Date().timeIntervalSince(last.at) < 4 else { return nil }
+        let reference = log.first { last.at.timeIntervalSince($0.at) <= 5.5 } ?? log[0]
+        return (SignalScale.bars(rssi: Int(last.ema)), last.ema - reference.ema)
+    }
+
+    // MARK: Solving
+
+    private func solvePass() async {
+        guard !solving else { return }
+        solving = true
+        defer { solving = false }
+
+        // Snapshot value copies for the detached solver.
+        let work = dirty.compactMap { id -> (String, [LocatorSample])? in
+            guard let buf = samples[id], buf.count >= BandLocator.minSamples else { return nil }
+            return (id, buf)
+        }
+        dirty.removeAll()
+
+        if !work.isEmpty {
+            let solved = await Task.detached(priority: .utility) {
+                work.compactMap { BandLocator.solve(id: $0.0, samples: $0.1) }
+            }.value
+            // Movement handling, two stages. The residual flag alone is only
+            // a SCREEN: the operator's own body shadows the link by 10–20 dB,
+            // so "recent samples disagree with the fit" happens on perfectly
+            // ordinary walks. (v4.1 dropped history straight off the flag —
+            // that fired on shadowing and made tracking WORSE, not better.)
+            // A flagged band must now also fail a POSITION-space check: solve
+            // the newest samples alone, and only if that recent-only fix
+            // lands clearly outside the full fix did the band actually move.
+            var suspects: [(id: String, full: BandLocationEstimate, recent: [LocatorSample])] = []
+            for estimate in solved {
+                debugLog.solve(estimate)
+                estimates[estimate.id] = smoothed(from: estimates[estimate.id], to: estimate)
+                relocating.remove(estimate.id)
+                // Evidence-age gate: see moveDetectMinAge.
+                let matured = firstSampleAt[estimate.id].map {
+                    Date().timeIntervalSince($0) >= Self.moveDetectMinAge
+                } ?? false
+                if estimate.recentMismatch && matured {
+                    let streak = (mismatchStreak[estimate.id] ?? 0) + 1
+                    mismatchStreak[estimate.id] = streak
+                    if streak >= 2, let buf = samples[estimate.id] {
+                        suspects.append((estimate.id, estimate,
+                                         Array(buf.suffix(Self.confirmWindow))))
+                    }
+                } else {
+                    mismatchStreak[estimate.id] = 0
+                }
+            }
+
+            if !suspects.isEmpty {
+                let checks = suspects
+                let recentFixes = await Task.detached(priority: .utility) {
+                    checks.map { BandLocator.solve(id: $0.id, samples: $0.recent) }
+                }.value
+                for (suspect, recentFix) in zip(suspects, recentFixes) {
+                    if let r = recentFix {
+                        let d = hypot(r.position.x - suspect.full.position.x,
+                                      r.position.y - suspect.full.position.y)
+                        // Gate on the FULL fix's σ only. The old form added
+                        // σ_recent too — but a quiet band's recent window is
+                        // exactly when σ_recent balloons (15 m on the 1536
+                        // moved band → a 37 m jump required), so the noisier
+                        // the band, the more unreachable relocation got.
+                        if d > max(3, 1.5 * suspect.full.sigmaMajor + 3) {
+                            // Confirmed move: adopt the recent-only fix (no
+                            // ellipse gap for the operator) and drop the
+                            // stale history so future solves agree with it.
+                            // Revoke the old confidence latch first: the recent
+                            // window may be too sparse/ambiguous to qualify,
+                            // in which case the person belongs in Not Localized
+                            // until fresh evidence passes the gate again.
+                            localizedIDs.remove(suspect.id)
+                            estimates[suspect.id] = r
+                            if let buf = samples[suspect.id] {
+                                samples[suspect.id] = Array(buf.suffix(Self.confirmWindow))
+                            }
+                            mismatchStreak[suspect.id] = 0
+                            signalShifted.remove(suspect.id)
+                            signalShiftedAt[suspect.id] = nil
+                            // The loudest-here marker points at the old spot;
+                            // let it re-learn from the live signal.
+                            peakEMA[suspect.id] = nil
+                            peakOnTrail[suspect.id] = nil
+                            debugLog.event("moved-confirmed", band: suspect.id,
+                                           detail: String(format: "%.1f m", d))
+                        } else if (mismatchStreak[suspect.id] ?? 0) >= Self.signalShiftHintStreak {
+                            // Sustained disagreement, but the recent-only fix
+                            // lands where the full fit already is. This is
+                            // the "moved and the flexible fit silently
+                            // absorbed it" signature (the 1536 move test) —
+                            // or heavy shadowing. Position-space can't tell
+                            // them apart, so don't touch the data; tell the
+                            // operator to re-walk and verify.
+                            signalShifted.insert(suspect.id)
+                            signalShiftedAt[suspect.id] = Date()
+                            mismatchStreak[suspect.id] = 0
+                            debugLog.event("signal-shifted", band: suspect.id,
+                                           detail: String(format: "%.1f m", d))
+                        } else {
+                            // Recent data agrees and the streak is young —
+                            // likely shadowing/fading. Keep the streak (a
+                            // real shift keeps flagging and reaches the hint;
+                            // a fade clears on the next quiet solve).
+                            debugLog.event("mismatch-static", band: suspect.id,
+                                           detail: String(format: "%.1f m", d))
+                        }
+                    } else if (mismatchStreak[suspect.id] ?? 0) >= 5 {
+                        // Sustained mismatch AND the recent window can't
+                        // produce a fix at all: the old position is stale and
+                        // nothing better exists yet — drop it honestly and
+                        // ask the operator to walk the area.
+                        mismatchStreak[suspect.id] = 0
+                        relocating.insert(suspect.id)
+                        signalShifted.remove(suspect.id)
+                        signalShiftedAt[suspect.id] = nil
+                        estimates[suspect.id] = nil
+                        if let buf = samples[suspect.id] {
+                            samples[suspect.id] = Array(buf.suffix(BandLocator.recentWindow))
+                        }
+                        lastSampleWeight[suspect.id] = 1
+                        peakEMA[suspect.id] = nil
+                        peakOnTrail[suspect.id] = nil
+                        dirty.insert(suspect.id)
+                        debugLog.event("relocate", band: suspect.id)
+                    }
+                }
+            }
+        }
+
+        // Verify-hints age out on their own — they describe a moment, not a
+        // state, and the streak machinery re-raises them if it persists.
+        if !signalShifted.isEmpty {
+            let cutoff = Date().addingTimeInterval(-Self.signalShiftedTTL)
+            for id in signalShifted where (signalShiftedAt[id] ?? .distantPast) < cutoff {
+                signalShifted.remove(id)
+                signalShiftedAt[id] = nil
+            }
+        }
+
+        // Mesh-assisted placement: bands with no direct fix but with BNDN
+        // links to ≥2 confidently located bands get a rough trilaterated
+        // position (big honest ellipse, dashed on the map). A later direct
+        // fix always replaces it.
+        if let scanner {
+            var neighbours: [String: [(position: CGPoint, distance: CGFloat)]] = [:]
+            // The scanner deliberately never deletes mesh edges (stale links
+            // stay on the topology map, greyed out) — but METRIC placement
+            // must not keep trusting a link that stopped being heard: a
+            // long-dead edge would keep placing/moving a band with its frozen
+            // RSSI. Twice the map's staleness threshold tolerates brief
+            // quiet spells without following ghosts.
+            let edgeCutoff = Date().addingTimeInterval(-BLEScanner.meshEdgeStaleAfter * 2)
+            for edge in scanner.meshEdges {
+                guard edge.lastSeen > edgeCutoff else { continue }
+                guard edge.from != BLEScanner.phoneNodeID, edge.to != BLEScanner.phoneNodeID
+                else { continue }
+                for (target, anchor) in [(edge.from, edge.to), (edge.to, edge.from)] {
+                    guard estimates[target]?.viaMesh != false,
+                          let a = estimates[anchor], !a.viaMesh, a.sigmaMajor < 8
+                    else { continue }
+                    neighbours[target, default: []].append(
+                        (a.position, BandLocator.meshLinkDistance(rssi: edge.rssi)))
+                }
+            }
+            for (id, anchors) in neighbours where anchors.count >= 2 {
+                if let est = BandLocator.trilaterate(id: id, anchors: anchors) {
+                    estimates[id] = est
+                    debugLog.solve(est)
+                }
+            }
+        }
+
+        // Promote only high-confidence DIRECT fixes. Mesh trilateration and
+        // weak/ambiguous early solves remain under "Not Localized". Once a
+        // person qualifies, keep them placed through later radio silence;
+        // only deleting the estimate (movement reset / frame break) revokes it.
+        for estimate in estimates.values where isReliablyLocalized(estimate) {
+            localizedIDs.insert(estimate.id)
+        }
+        localizedIDs = Set(localizedIDs.filter { estimates[$0] != nil })
+
+        // Bands heard directly this survey but not yet reliably localized.
+        pendingBands = samples.keys
+            .filter { !localizedIDs.contains($0) }
+            .sorted()
+
+        // Straightness of the walked trail (eigen ratio of its position
+        // covariance): a nearly 1-D walk carries almost no cross-track
+        // information — the geometry that breeds mirror ambiguity. Feeds a
+        // proactive "add a perpendicular leg" hint BEFORE ambiguity strikes.
+        trailIsStraight = {
+            guard trail.count >= 12 else { return false }
+            let n = CGFloat(trail.count)
+            var mx: CGFloat = 0, my: CGFloat = 0
+            for p in trail { mx += p.x; my += p.y }
+            mx /= n; my /= n
+            var sxx: CGFloat = 0, syy: CGFloat = 0, sxy: CGFloat = 0
+            for p in trail {
+                sxx += (p.x - mx) * (p.x - mx)
+                syy += (p.y - my) * (p.y - my)
+                sxy += (p.x - mx) * (p.y - my)
+            }
+            sxx /= n; syy /= n; sxy /= n
+            let tr = sxx + syy
+            guard tr > 4 else { return false }   // < ~2 m spread: too early to nag
+            let disc = sqrt(max(0, tr * tr / 4 - (sxx * syy - sxy * sxy)))
+            let minor = max(0, tr / 2 - disc)
+            return minor / max(tr / 2 + disc, 0.001) < 0.02   // σ ratio ≲ 1:7
+        }()
+    }
+
+    /// Blend a fresh direct solve into the displayed estimate. Mesh-placed or
+    /// far-jumping fixes snap instead (relocation must not lag).
+    private func smoothed(from old: BandLocationEstimate?,
+                          to new: BandLocationEstimate) -> BandLocationEstimate {
+        guard let old, !old.viaMesh else { return new }
+        var new = new
+        // Mirror-lobe continuity: with two near-equal lobes the solver's
+        // dominant-lobe choice can still flip between solves (posterior mass
+        // hovers around 50/50) — without hysteresis the marker would
+        // teleport between the candidates. Stick with the lobe the operator
+        // is already looking at; both stay drawn regardless, and a genuine
+        // resolution (ambiguity clearing) ends the swapping by itself.
+        if new.isAmbiguous, let twin = new.secondaryPosition {
+            let dPrimary = hypot(new.position.x - old.position.x,
+                                 new.position.y - old.position.y)
+            let dTwin = hypot(twin.x - old.position.x, twin.y - old.position.y)
+            if dTwin < dPrimary {
+                new.secondaryPosition = new.position
+                new.position = twin
+            }
+        }
+        let dx = new.position.x - old.position.x
+        let dy = new.position.y - old.position.y
+        guard hypot(dx, dy) < Self.smoothingSnapDistance else { return new }
+        let a = Self.estimateSmoothing
+        var out = new
+        out.position = CGPoint(x: old.position.x + a * dx, y: old.position.y + a * dy)
+        out.sigmaMajor = old.sigmaMajor + a * (new.sigmaMajor - old.sigmaMajor)
+        out.sigmaMinor = old.sigmaMinor + a * (new.sigmaMinor - old.sigmaMinor)
+        // Ellipse orientation is π-periodic; step along the short way round.
+        var dTheta = new.orientation - old.orientation
+        while dTheta > .pi / 2 { dTheta -= .pi }
+        while dTheta < -.pi / 2 { dTheta += .pi }
+        out.orientation = old.orientation + a * dTheta
+        return out
+    }
+
+    // MARK: Operator guidance
+
+    var statusHint: String? {
+        if phase == .running && poseQuality == .none {
+            return "No motion tracking available — allow camera or motion access in Settings."
+        }
+        if phase == .running, let broke = frameBrokeAt,
+           Date().timeIntervalSince(broke) < 12 {
+            return "Camera tracking jumped — band evidence was reset. Keep walking to re-locate."
+        }
+        if phase == .running && !relocating.isEmpty {
+            return relocating.count == 1
+                ? "A band's signal no longer matches its position — it may have moved. Walk its area to re-locate it."
+                : "\(relocating.count) bands' signals no longer match their positions — they may have moved. Keep walking to re-locate them."
+        }
+        if phase == .running && !signalShifted.isEmpty {
+            return signalShifted.count == 1
+                ? "A band's recent signal doesn't match its estimate — it may have moved. Re-walk near it to verify."
+                : "\(signalShifted.count) bands' recent signals don't match their estimates — re-walk near them to verify."
+        }
+        let ambiguous = estimates.values.filter { $0.isAmbiguous && !$0.viaMesh }
+        if !ambiguous.isEmpty {
+            return "Position ambiguous for \(ambiguous.count) band\(ambiguous.count == 1 ? "" : "s") — walk an L-shape or circle to resolve."
+        }
+        if phase == .running, trailIsStraight,
+           !pendingBands.isEmpty
+               || estimates.values.contains(where: { !$0.viaMesh && $0.sigmaMajor > 3 }) {
+            return "Your path is nearly straight — add a perpendicular leg so positions can lock in."
+        }
+        if phase == .running && !pendingBands.isEmpty {
+            return "Keep walking to locate \(pendingBands.count) more band\(pendingBands.count == 1 ? "" : "s")."
+        }
+        if phase == .running && estimates.isEmpty && samples.isEmpty {
+            return "Walk the site — positions appear as bands are heard from different spots."
+        }
+        return nil
+    }
+}
+
+// MARK: - ARSessionDelegate (errors/interruptions only — pose is polled)
+
+extension SurveyEngine: ARSessionDelegate {
+    nonisolated func session(_ session: ARSession, didFailWithError error: Error) {
+        // Camera denied, sensor unavailable, world tracking failed — fall
+        // back to steps + compass rather than dying.
+        Task { @MainActor [weak self] in
+            guard let self, self.phase == .running, self.mode == .ar else { return }
+            self.arSession?.pause()
+            self.arSession = nil
+            self.startPedometer()
+        }
+    }
+}
+
+// MARK: - CLLocationManagerDelegate (north + geo origin only)
+
+extension SurveyEngine: CLLocationManagerDelegate {
+    nonisolated func locationManager(_ manager: CLLocationManager,
+                                     didUpdateLocations locations: [CLLocation]) {
+        guard let latest = locations.last else { return }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            // Keep the most ACCURATE fix as the survey-origin stamp: the
+            // survey frame's (0,0) is wherever tracking started, and this is
+            // its approximate place on Earth for the report.
+            if latest.horizontalAccuracy > 0,
+               latest.horizontalAccuracy < (self.originGPS?.horizontalAccuracy ?? .greatestFiniteMagnitude) {
+                self.originGPS = latest
+            }
+        }
+    }
+
+    nonisolated func locationManager(_ manager: CLLocationManager,
+                                     didUpdateHeading newHeading: CLHeading) {
+        let degrees = newHeading.trueHeading >= 0 ? newHeading.trueHeading
+                                                  : newHeading.magneticHeading
+        guard newHeading.headingAccuracy >= 0, newHeading.headingAccuracy < 35 else { return }
+        Task { @MainActor [weak self] in
+            guard let self, self.mode == .ar, let phi = self.phoneHeading else { return }
+            // The compass says the camera's forward direction lies `degrees`
+            // clockwise from north; the same direction is `phi` in map math
+            // angles. North on the map is therefore forward rotated BACK by
+            // that amount — i.e. phi plus the heading (math angles run CCW).
+            // Display-only (north arrow, report); a sign error here can't
+            // corrupt geometry, only mirror the arrow.
+            self.northAngle = phi + degrees * .pi / 180
+        }
+    }
+}
