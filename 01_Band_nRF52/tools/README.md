@@ -1,0 +1,20 @@
+# tools — Mac-side BLE mesh sniffers
+
+Python scripts (need `bleak`: `pip install bleak` in any venv outside the Proton tree) that use
+the Mac's own Bluetooth radio to observe the band mesh on air. Used 2026-07-13 to diagnose and
+verify the BNDN/BNDI starvation fix (the 5 s guarantee deadlines); keep for the still-pending
+4-band saturation retest.
+
+- `mesh_sniff.py` — ~18 s capture; collects unique mfr payloads per advertiser, then decodes
+  and prints each with its count. Good for a quick "who is emitting what" snapshot.
+- `mesh_sniff_long.py` — 60 s capture; live-prints every BAND/BNDI/BNDN packet with a
+  timestamp and per-originator packet-type counts at the end. Good for verifying emission
+  cadence (e.g. BNDN every ~3 s per band, BNDI fragments cycling) under relay load.
+
+**Offset note:** CoreBluetooth/bleak strips the 2-byte company ID (0xFFFF) from manufacturer
+data, so all offsets in these scripts are **2 less** than the on-air tables in CLAUDE.md
+(`m[0:4]` = magic, BAND state at `m[4]`, mesh header from `m[10]`). Not a contract mismatch.
+
+Run with cwd outside the Proton tree (see CLAUDE.md / memory: Proton dir enumeration EPERMs),
+e.g. `cd /tmp && <venv>/bin/python "<this folder>/mesh_sniff_long.py"`. macOS will prompt for
+Bluetooth permission on first run of the host terminal.

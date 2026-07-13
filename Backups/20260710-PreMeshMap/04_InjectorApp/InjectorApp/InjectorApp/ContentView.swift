@@ -1,0 +1,807 @@
+//
+//  ContentView.swift
+//  InjectorApp
+//
+//  Setup-side companion to FindBand. Same look. Tapping a band expands it
+//  into a form (First Name / Last Name / Birthday / Gender) plus state-aware
+//  buttons:
+//
+//    STANDBY: form hidden behind a "Start Injection" wake action — STANDBY's
+//             slow adv interval would make a direct write painfully slow.
+//    INJECT:  form + Inject button enabled, Cancel button alongside.
+//    ACTIVE:  SOS lockout — no form, no buttons. The firmware refuses
+//             identity writes in ACTIVE and this UI mirrors that.
+//
+//  After a successful write while in INJECT the band auto-returns to STANDBY;
+//  the UI flips back to the "Start Injection" CTA via the band's next adv.
+//
+
+import SwiftUI
+import CoreBluetooth
+
+// Bump these by hand any time the app source is edited. The footer at the
+// bottom of the main screen reads from here so the running build is always
+// self-identifying.
+enum BuildInfo {
+    static let stage   = "ALPHA"
+    static let version = "1.3"
+    static let date    = "2026-07-10 09:07"
+}
+
+struct IdentityDraft: Equatable {
+    var firstName: String = ""
+    var lastName:  String = ""
+    var birthday:  Date   = Calendar.current.date(byAdding: .year, value: -30, to: Date()) ?? Date()
+    var gender:    Gender = .masculine
+
+    enum Gender: String, CaseIterable, Identifiable {
+        case masculine
+        case feminine
+        case other
+
+        var id: String { rawValue }
+        var displayLabel: String {
+            switch self {
+            case .masculine: return "Masculine"
+            case .feminine:  return "Feminine"
+            case .other:     return "Other"
+            }
+        }
+    }
+
+    /// Firmware-side IDENTITY_MAX: writes longer than this are truncated by
+    /// the band (possibly mid-field), so we refuse to send them at all.
+    static let maxPayloadBytes = 96
+
+    /// `|` is the wire delimiter — it must never appear inside a field, or
+    /// every later field shifts and FindBand's parser fails on the age,
+    /// leaving the rescuer staring at "Loading personal data…" forever.
+    private static func sanitized(_ s: String) -> String {
+        s.replacingOccurrences(of: "|", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Pipe-delimited wire format: `"<First> <Last>|<Age>|<Gender>|<YYYY-MM-DD>"`.
+    /// The birthday is the 4th field; FindBand reads it when present and falls
+    /// back to the 3-field shape for identities from older builds.
+    ///
+    /// The wire date must be locale/timezone-independent: always Gregorian
+    /// (a phone set to e.g. the Buddhist calendar must not bake year 2569
+    /// into the band) and always the calendar day the user actually picked
+    /// (formatting the picker's local-time Date in UTC shifts it ±1 day at
+    /// many offsets). So we take the local Gregorian Y-M-D components and
+    /// write those digits directly. FindBand decodes at UTC midnight and
+    /// also displays in UTC, so the day round-trips exactly.
+    func payload(now: Date = Date()) -> Data? {
+        let trimmedFirst = Self.sanitized(firstName)
+        let trimmedLast  = Self.sanitized(lastName)
+        guard !trimmedFirst.isEmpty, !trimmedLast.isEmpty else { return nil }
+
+        let fullName = "\(trimmedFirst) \(trimmedLast)"
+        var gregorian = Calendar(identifier: .gregorian)
+        gregorian.timeZone = .current
+        let age = gregorian.dateComponents([.year], from: birthday, to: now).year ?? 0
+        let comps = gregorian.dateComponents([.year, .month, .day], from: birthday)
+        let isoBirthday = String(format: "%04d-%02d-%02d",
+                                 comps.year ?? 0, comps.month ?? 0, comps.day ?? 0)
+        let str = "\(fullName)|\(max(0, age))|\(gender.rawValue)|\(isoBirthday)"
+        guard let data = str.data(using: .utf8),
+              data.count <= Self.maxPayloadBytes else { return nil }
+        return data
+    }
+
+    // payload() is the single source of truth for validity: non-empty names
+    // AND the encoded result fits the band's 96-byte identity slot (names
+    // with diacritics/emoji inflate in UTF-8).
+    var isValid: Bool { payload() != nil }
+}
+
+struct ContentView: View {
+    @StateObject private var scanner = BLEScanner()
+    @State private var showInjected = false   // collapsed by default — these
+                                              //   bands are "done"
+    @State private var showRefreshConfirmation = false
+    @State private var expandedBands: Set<UUID> = []
+    @State private var drafts: [UUID: IdentityDraft] = [:]
+    @State private var clearConfirmationBandID: UUID?
+
+    // The InjectorApp is a setup tool, not a tracker — a band that drifts out
+    // of range mid-setup just disappears. Unlike FindBand, there's no value in
+    // surfacing "last seen 4 m ago" for a band the user can't act on anyway.
+    // Open: reachable, no identity in NVS — the bands the user came here to
+    // configure. Always visible.
+    private var openBands: [DiscoveredBand] {
+        scanner.bands.filter { $0.isReachable && !$0.hasIdentity }
+    }
+    // Injected: reachable, identity already stored. Pushed into a collapsed
+    // section so a long list of done bands doesn't crowd the open ones.
+    private var injectedBands: [DiscoveredBand] {
+        scanner.bands.filter { $0.isReachable && $0.hasIdentity }
+    }
+
+    var body: some View {
+        NavigationStack {
+            content
+                .navigationTitle("Inject")
+                .toolbar {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button {
+                            showRefreshConfirmation = true
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                        .accessibilityLabel("Refresh list")
+                    }
+                }
+                .alert("Refresh band list?", isPresented: $showRefreshConfirmation) {
+                    Button("Cancel", role: .cancel) {}
+                    Button("Refresh", role: .destructive) {
+                        expandedBands.removeAll()
+                        scanner.refresh()
+                    }
+                } message: {
+                    Text("This clears every discovered band and restarts the scan. Draft form data is kept.")
+                }
+                .alert(
+                    "Clear injected data?",
+                    isPresented: Binding(
+                        get: { clearConfirmationBandID != nil },
+                        set: { if !$0 { clearConfirmationBandID = nil } }
+                    ),
+                    presenting: clearConfirmationBandID.flatMap { id in
+                        scanner.bands.first(where: { $0.id == id })
+                    }
+                ) { band in
+                    Button("Cancel", role: .cancel) {}
+                    Button("Clear", role: .destructive) {
+                        scanner.clear(band: band)
+                    }
+                } message: { band in
+                    Text("This wipes the wearer's data on \(band.name). The band will return to the Open section.")
+                }
+                .safeAreaInset(edge: .bottom, spacing: 0) { buildFooter }
+        }
+    }
+
+    private var buildFooter: some View {
+        HStack(spacing: 8) {
+            Text(BuildInfo.stage)
+                .font(.caption2.weight(.bold))
+                .foregroundStyle(.orange)
+            Text("v\(BuildInfo.version)")
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.secondary)
+            Spacer()
+            Text(BuildInfo.date)
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity)
+        .background(.bar)
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        if scanner.state != .poweredOn {
+            statusView
+        } else if openBands.isEmpty && injectedBands.isEmpty {
+            // We only show reachable bands now (the unreachable section is
+            // gone), so the empty state has to track *visible* bands rather
+            // than scanner.bands — otherwise a list that's "full of nothing"
+            // would render as a blank screen once every band drifts away.
+            emptyView
+        } else {
+            bandsList
+        }
+    }
+
+    private var bandsList: some View {
+        List {
+            // OPEN — bands that haven't been injected yet. Plain section, no
+            // disclosure, since these are the user's primary work surface.
+            if !openBands.isEmpty {
+                Section {
+                    ForEach(openBands) { band in bandRow(for: band) }
+                } header: {
+                    HStack {
+                        Image(systemName: "tray.fill")
+                        Text("Open")
+                        Spacer()
+                        Text("\(openBands.count)").foregroundStyle(.secondary)
+                    }
+                }
+            }
+
+            // INJECTED — bands that already have identity data in NVS. Pushed
+            // into a collapsed disclosure so they don't crowd the open ones.
+            if !injectedBands.isEmpty {
+                Section {
+                    DisclosureGroup(isExpanded: $showInjected) {
+                        ForEach(injectedBands) { band in bandRow(for: band) }
+                    } label: {
+                        HStack {
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(.green)
+                            Text("Injected")
+                            Spacer()
+                            Text("\(injectedBands.count)")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+
+        }
+        .listStyle(.insetGrouped)
+    }
+
+    private func bandRow(for band: DiscoveredBand) -> some View {
+        BandRow(
+            band: band,
+            isExpanded: expandedBands.contains(band.id),
+            draft: bindingForDraft(band.id),
+            injectionStatus: scanner.injectionStatus[band.id] ?? .idle,
+            onTap: { toggleExpand(band.id) },
+            onPing:           { scanner.ping(band: band) },
+            onStartInjection: { scanner.wakeForInject(band: band) },
+            onCancel:         { scanner.cancelInject(band: band) },
+            onInject:         { inject(band: band) },
+            onClear:          { clearConfirmationBandID = band.id }
+        )
+    }
+
+    private func bindingForDraft(_ id: UUID) -> Binding<IdentityDraft> {
+        Binding(
+            get: { self.drafts[id] ?? IdentityDraft() },
+            set: { newValue in
+                self.drafts[id] = newValue
+                // Editing the form after a result clears that result, so the
+                // user isn't told their *previous* inject succeeded while
+                // staring at fresh, unsent input.
+                switch self.scanner.injectionStatus[id] ?? .idle {
+                case .success, .failed:
+                    self.scanner.clearStatus(for: id)
+                default:
+                    break
+                }
+            }
+        )
+    }
+
+    private func toggleExpand(_ id: UUID) {
+        if expandedBands.contains(id) {
+            expandedBands.remove(id)
+        } else {
+            expandedBands.insert(id)
+            if drafts[id] == nil { drafts[id] = IdentityDraft() }
+        }
+    }
+
+    private func inject(band: DiscoveredBand) {
+        let draft = drafts[band.id] ?? IdentityDraft()
+        guard let payload = draft.payload() else { return }
+        scanner.inject(band: band, payload: payload)
+    }
+
+    private var statusView: some View {
+        ContentUnavailableView(
+            stateLabel,
+            systemImage: "antenna.radiowaves.left.and.right.slash",
+            description: Text(stateDescription)
+        )
+    }
+
+    private var emptyView: some View {
+        ContentUnavailableView(
+            "Searching for bands…",
+            systemImage: "dot.radiowaves.left.and.right",
+            description: Text("Make sure a band is powered on and nearby.")
+        )
+    }
+
+    private var stateLabel: String {
+        switch scanner.state {
+        case .poweredOff:   return "Bluetooth is off"
+        case .unauthorized: return "Bluetooth permission denied"
+        case .unsupported:  return "Bluetooth not supported"
+        case .resetting:    return "Bluetooth resetting…"
+        case .unknown:      return "Starting Bluetooth…"
+        case .poweredOn:    return "Ready"
+        @unknown default:   return "Unknown state"
+        }
+    }
+
+    private var stateDescription: String {
+        switch scanner.state {
+        case .poweredOff:   return "Turn Bluetooth on in Control Center to scan for bands."
+        case .unauthorized: return "Enable Bluetooth access for InjectorApp in Settings."
+        default:            return ""
+        }
+    }
+}
+
+// MARK: - Band row
+
+private struct BandRow: View {
+    let band: DiscoveredBand
+    let isExpanded: Bool
+    @Binding var draft: IdentityDraft
+    let injectionStatus: InjectionStatus
+    let onTap: () -> Void
+    let onPing: () -> Void
+    let onStartInjection: () -> Void
+    let onCancel: () -> Void
+    let onInject: () -> Void
+    let onClear: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            mainRow
+            if isExpanded {
+                Divider()
+                injectForm
+                    .padding(.leading, 4)
+                    .padding(.top, 4)
+            }
+        }
+        .padding(.vertical, 4)
+        .opacity(band.isReachable ? 1.0 : 0.5)
+        .contentShape(Rectangle())
+        .onTapGesture(perform: onTap)
+    }
+
+    // MARK: header (matches FindBand's layout, plus an INJECT badge)
+
+    private var mainRow: some View {
+        HStack(spacing: 12) {
+            VStack(spacing: 2) {
+                Image(systemName: "dot.radiowaves.left.and.right")
+                    .font(.title2)
+                    .foregroundStyle(signalColor)
+                signalLabel
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .fixedSize()
+            }
+            .frame(width: 56)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    HStack(spacing: 4) {
+                        Text("ID")
+                            .foregroundStyle(.secondary)
+                        Text(serialNumber)
+                    }
+                    .font(.headline)
+                    .lineLimit(1)
+                    stateBadge
+                }
+                bottomRow
+            }
+
+            Spacer()
+
+            // Ping — locate-this-band. Works in any state (firmware allows
+            // CMD_BLINK from STANDBY/INJECT/ACTIVE). Hidden on unreachable
+            // bands since the write would just sit in the queue forever.
+            if band.isReachable {
+                Button(action: onPing) {
+                    Image(systemName: "bell.fill")
+                        .font(.subheadline)
+                        .frame(width: 32, height: 32)
+                }
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.circle)
+                .accessibilityLabel("Ping \(band.name)")
+            }
+
+            Image(systemName: "chevron.right")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                .animation(.easeInOut(duration: 0.2), value: isExpanded)
+        }
+    }
+
+    @ViewBuilder
+    private var stateBadge: some View {
+        switch band.state {
+        case .active:
+            Image(systemName: "sos")
+                .font(.subheadline.weight(.bold))
+                .foregroundStyle(.red)
+                .accessibilityLabel("Emergency mode")
+        case .inject:
+            Text("INJECT")
+                .font(.caption.weight(.bold))
+                .foregroundStyle(.blue)
+                .accessibilityLabel("Inject mode")
+        case .standby, .unknown:
+            Text("STBY")
+                .font(.subheadline.weight(.bold))
+                .foregroundStyle(.secondary)
+                .accessibilityLabel("Standby mode")
+        }
+    }
+
+    // MARK: form
+
+    @ViewBuilder
+    private var injectForm: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            // The form fields stay hidden until the band confirms it's actually
+            // in INJECT (or already in ACTIVE/SOS). Showing the inputs while
+            // the band is still asleep would invite the user to type into a
+            // textbox attached to a device they can't actually write to yet.
+            if showFormFields {
+                VStack(alignment: .leading, spacing: 8) {
+                    labeledField("First Name") {
+                        TextField("e.g. Max", text: $draft.firstName)
+                            .textInputAutocapitalization(.words)
+                            .autocorrectionDisabled()
+                            .textContentType(.givenName)
+                    }
+                    labeledField("Last Name") {
+                        TextField("e.g. Mustermann", text: $draft.lastName)
+                            .textInputAutocapitalization(.words)
+                            .autocorrectionDisabled()
+                            .textContentType(.familyName)
+                    }
+                    labeledField("Birthday") {
+                        DatePicker("",
+                                   selection: $draft.birthday,
+                                   in: ...Date(),
+                                   displayedComponents: .date)
+                            .labelsHidden()
+                            .datePickerStyle(.compact)
+                    }
+                    labeledField("Gender") {
+                        Picker("", selection: $draft.gender) {
+                            ForEach(IdentityDraft.Gender.allCases) { g in
+                                Text(g.displayLabel).tag(g)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                    }
+                }
+            }
+
+            actionButtons
+
+            // Names are filled in but the UTF-8 payload exceeds the band's
+            // 96-byte identity slot — say so instead of leaving the Inject
+            // button mysteriously disabled.
+            if showFormFields, draftTooLong {
+                Text("This name is too long to fit on the band — shorten it to inject.")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+
+            if let detail = statusDetail {
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(statusDetailColor)
+            }
+        }
+    }
+
+    private var showFormFields: Bool {
+        switch band.state {
+        case .inject:            return true
+        case .active:            return false   // SOS lockout — see actionButtons
+        case .standby, .unknown: return false
+        }
+    }
+
+    @ViewBuilder
+    private var actionButtons: some View {
+        switch band.state {
+        case .standby, .unknown:
+            // STBY: a single CTA to wake the band. Inject is intentionally
+            // hidden — a direct write here would block ~10 s on adv discovery.
+            Button(action: onStartInjection) {
+                HStack {
+                    startInjectionIcon
+                    Text(startInjectionLabel)
+                        .fontWeight(.semibold)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 4)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.blue)
+            .disabled(!canWake)
+
+        case .inject:
+            VStack(spacing: 8) {
+                HStack(spacing: 12) {
+                    Button(action: onCancel) {
+                        Text("Cancel")
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 4)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.secondary)
+                    .disabled(isCancelling)
+
+                    Button(action: onInject) {
+                        HStack {
+                            injectIcon
+                            Text(injectLabel)
+                                .fontWeight(.semibold)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 4)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(injectTint)
+                    .disabled(!canInject)
+                }
+                // Clear sits on its own row, destructive-tinted, so it's
+                // visually distinct from "go back to standby" (Cancel) and
+                // "update the data" (Inject). Only meaningful when there's
+                // something to wipe.
+                if band.hasIdentity {
+                    Button(role: .destructive, action: onClear) {
+                        HStack {
+                            Image(systemName: "trash")
+                            Text("Clear injected data")
+                                .fontWeight(.semibold)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 4)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.red)
+                    .disabled({
+                        if case .sending = injectionStatus { return true }
+                        return false
+                    }())
+                }
+            }
+
+        case .active:
+            // SOS lockout. The wearer's identity must not change while a
+            // rescue is in progress — both the firmware (id_access_cb returns
+            // WRITE_NOT_PERMITTED in ACTIVE) and this UI enforce that. No
+            // form, no button, just a clear explanation.
+            HStack(spacing: 8) {
+                Image(systemName: "lock.fill")
+                    .foregroundStyle(.red)
+                Text("Injection is locked while the band is in SOS mode.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.vertical, 4)
+        }
+    }
+
+    private func labeledField<Content: View>(_ label: String,
+                                              @ViewBuilder content: () -> Content) -> some View {
+        HStack(alignment: .center, spacing: 12) {
+            Text(label)
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .frame(width: 90, alignment: .leading)
+            content()
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    // MARK: button labels / state
+
+    // Both names present, yet the draft won't encode — the only remaining
+    // cause is the 96-byte payload cap.
+    private var draftTooLong: Bool {
+        !draft.firstName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !draft.lastName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !draft.isValid
+    }
+
+    private var canWake: Bool {
+        guard band.isReachable else { return false }
+        if case .waking = injectionStatus { return false }
+        return true
+    }
+
+    private var canInject: Bool {
+        guard band.isReachable, draft.isValid else { return false }
+        if case .sending = injectionStatus { return false }
+        return true
+    }
+
+    private var isCancelling: Bool {
+        if case .cancelling = injectionStatus { return true }
+        return false
+    }
+
+    private var startInjectionLabel: String {
+        switch injectionStatus {
+        case .waking:       return "Waking…"
+        case .failed:       return "Retry start"
+        default:            return "Start Injection"
+        }
+    }
+
+    @ViewBuilder
+    private var startInjectionIcon: some View {
+        switch injectionStatus {
+        case .waking:
+            ProgressView()
+                .controlSize(.small)
+                .tint(.white)
+        case .failed:
+            Image(systemName: "exclamationmark.triangle.fill")
+        default:
+            Image(systemName: "bolt.fill")
+        }
+    }
+
+    private var injectLabel: String {
+        switch injectionStatus {
+        case .sending:      return "Injecting…"
+        case .success:      return "Injected"
+        case .failed:       return "Retry inject"
+        default:            return "Inject"
+        }
+    }
+
+    @ViewBuilder
+    private var injectIcon: some View {
+        switch injectionStatus {
+        case .sending:
+            ProgressView()
+                .controlSize(.small)
+                .tint(.white)
+        case .success:
+            Image(systemName: "checkmark.circle.fill")
+        case .failed:
+            Image(systemName: "exclamationmark.triangle.fill")
+        default:
+            Image(systemName: "syringe.fill")
+        }
+    }
+
+    private var injectTint: Color {
+        switch injectionStatus {
+        case .success: return .green
+        case .failed:  return .orange
+        default:       return .accentColor
+        }
+    }
+
+    private var statusDetail: String? {
+        switch injectionStatus {
+        case .failed(let reason):
+            return reason
+        case .success(let at):
+            let fmt = DateFormatter()
+            fmt.timeStyle = .medium
+            return "Saved to band at \(fmt.string(from: at))"
+        case .waking:
+            return "Waking the band — this takes up to 10 s while it's asleep."
+        case .cancelling:
+            return "Returning band to standby…"
+        default:
+            return nil
+        }
+    }
+
+    private var statusDetailColor: Color {
+        switch injectionStatus {
+        case .failed:  return .orange
+        case .success: return .green
+        default:       return .secondary
+        }
+    }
+
+    // MARK: signal / battery helpers (matches FindBand)
+
+    private var signalBars: Int {
+        if band.rssi >= -80  { return 10 }
+        if band.rssi <= -100 { return 0 }
+        return (band.rssi + 100) / 2
+    }
+
+    private var signalColor: Color {
+        if !band.isReachable || band.isLost { return .gray }
+        switch signalBars {
+        case ...3: return .red
+        case ...6: return .orange
+        default:   return .green
+        }
+    }
+
+    private var serialNumber: String {
+        if band.name.hasPrefix("BAND-") {
+            return String(band.name.dropFirst("BAND-".count))
+        }
+        return band.name
+    }
+
+    @ViewBuilder
+    private var signalLabel: some View {
+        if !band.isReachable {
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                let elapsed = max(0, Int(context.date.timeIntervalSince(band.lastSeen)))
+                Text(Self.formatDuration(elapsed))
+            }
+        } else if band.isLost {
+            BlinkingDots()
+        } else {
+            Text("\(signalBars)/10")
+        }
+    }
+
+    private var bottomRow: some View {
+        HStack(spacing: 8) {
+            batteryLabel
+                .fixedSize()
+        }
+        .font(.caption.monospacedDigit())
+    }
+
+    @ViewBuilder
+    private var batteryLabel: some View {
+        if let pct = band.battery {
+            HStack(spacing: 2) {
+                Image(systemName: Self.batterySymbol(for: pct))
+                Text("\(pct)%")
+            }
+            .foregroundStyle(batteryColor(for: pct))
+        }
+    }
+
+    private static func batterySymbol(for pct: Int) -> String {
+        switch pct {
+        case ..<13:  return "battery.0percent"
+        case ..<38:  return "battery.25percent"
+        case ..<63:  return "battery.50percent"
+        case ..<88:  return "battery.75percent"
+        default:     return "battery.100percent"
+        }
+    }
+
+    private func batteryColor(for pct: Int) -> Color {
+        if !band.isReachable || band.isLost { return .gray }
+        switch pct {
+        case ..<20:  return .red
+        case ..<50:  return .orange
+        default:     return .green
+        }
+    }
+
+    static func formatDuration(_ seconds: Int) -> String {
+        let s = max(0, seconds)
+        if s < 60 { return "\(s)s" }
+        let minutes = s / 60
+        let secs = s % 60
+        if minutes < 60 { return "\(minutes)m \(secs)s" }
+        let hours = minutes / 60
+        let mins = minutes % 60
+        if hours < 24 { return "\(hours)h \(mins)m" }
+        let days = hours / 24
+        let hrs = hours % 24
+        return "\(days)d \(hrs)h"
+    }
+}
+
+private struct BlinkingDots: View {
+    @State private var faded = false
+    var body: some View {
+        Text("...")
+            .opacity(faded ? 0.25 : 1.0)
+            .onAppear {
+                withAnimation(.easeInOut(duration: 0.6).repeatForever(autoreverses: true)) {
+                    faded = true
+                }
+            }
+    }
+}
+
+#Preview {
+    ContentView()
+}

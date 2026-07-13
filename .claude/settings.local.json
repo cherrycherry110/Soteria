@@ -1,0 +1,20 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(command -v pio)",
+      "Bash(pio --version)",
+      "Bash(~/.platformio/penv/bin/pio run *)",
+      "Bash(~/.platformio/penv/bin/pio --version)",
+      "Bash(cp -R \"/Users/cherry/Library/CloudStorage/ProtonDrive-tom@tompradella.com-folder/02_Design/01_Study/03_Classes/24_Bachelor Thesis/02_Coding/01_Band/.\" /tmp/band-build-copy/)",
+      "Bash(rm -rf /tmp/band-build-copy/.pio)",
+      "Read(//tmp/**)",
+      "Read(//Users/cherry/.platformio/penv/bin/**)",
+      "Read(//opt/homebrew/bin/**)",
+      "Bash(/Users/cherry/.platformio/penv/bin/pio run *)",
+      "Bash(cd \"/Users/cherry/Library/CloudStorage/ProtonDrive-tom@tompradella.com-folder/02_Design/01_Study/03_Classes/24_Bachelor_Thesis/02_Coding/01_Band_nRF52\" && ls /dev/cu.usbmodem* 2>/dev/null && ~/.platformio/penv/bin/pio run -e band_nrf52 -t upload 2>&1 | tail -15)",
+      "WebFetch(domain:docs.zephyrproject.org)",
+      "Bash(cd ~/.platformio/packages/framework-arduinoadafruitnrf52 2>/dev/null && echo \"=== FILE_O_ flags + open/read/write/remove API ===\" && grep -rnE 'FILE_O_READ|FILE_O_WRITE|class File|bool begin|open *\\\\\\(|size_t \\(write|read\\)|bool remove|bool exists' libraries/Adafruit_LittleFS/src/*.h | head -30 && echo \"=== InternalFileSystem begin ===\" && grep -nE 'begin|class InternalFileSystem' libraries/InternalFileSytem/src/InternalFileSystem.h)",
+      "Bash(tee /dev/stderr)"
+    ]
+  }
+}
