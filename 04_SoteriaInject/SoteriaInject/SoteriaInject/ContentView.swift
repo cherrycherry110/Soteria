@@ -24,8 +24,8 @@ import CoreBluetooth
 // self-identifying.
 enum BuildInfo {
     static let stage   = "ALPHA"
-    static let version = "1.9"
-    static let date    = "2026-07-13 20:06"
+    static let version = "2.0"
+    static let date    = "2026-07-13 20:22"
 }
 
 struct IdentityDraft: Equatable {
@@ -142,7 +142,9 @@ struct ContentView: View {
                             showRefreshConfirmation = true
                         } label: {
                             Image(systemName: "arrow.clockwise")
+                                .foregroundStyle(.primary)
                         }
+                        .tint(.primary)
                         .accessibilityLabel("Refresh list")
                     }
                 }
@@ -261,7 +263,7 @@ struct ContentView: View {
                                 Image(systemName: "chevron.down")
                                     .rotationEffect(.degrees(showInjected ? 180 : 0))
                             }
-                            .foregroundStyle(SoteriaDesign.normal)
+                            .foregroundStyle(.primary)
                             .padding(.horizontal, 14)
                             .frame(height: 46)
                         }
@@ -449,7 +451,7 @@ private struct BandRow: View, Equatable {
                     .foregroundStyle(signalColor)
                 signalLabel
                     .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(signalTextColor)
                     .fixedSize()
             }
             .frame(width: 56)
@@ -459,6 +461,7 @@ private struct BandRow: View, Equatable {
                     HStack(spacing: 4) {
                         Text("ID")
                             .foregroundStyle(.secondary)
+                            .fontWeight(isExpanded ? .bold : .regular)
                         Text(serialNumber)
                     }
                     .font(.headline)
@@ -481,6 +484,7 @@ private struct BandRow: View, Equatable {
                 }
                 .buttonStyle(.glass)
                 .buttonBorderShape(.circle)
+                .tint(SoteriaDesign.normal)
                 .accessibilityLabel("Ping \(band.name)")
             }
 
@@ -819,7 +823,16 @@ private struct BandRow: View, Equatable {
 
     private var signalColor: Color {
         if !band.isReachable || band.isLost { return SoteriaDesign.unavailable }
-        return signalBars <= 2 ? SoteriaDesign.unavailable : SoteriaDesign.normal
+        switch signalBars {
+        case ...3: return .red
+        case ...6: return .orange
+        default:   return .green
+        }
+    }
+
+    private var signalTextColor: Color {
+        if !band.isReachable || band.isLost { return SoteriaDesign.unavailable }
+        return .primary
     }
 
     private var serialNumber: String {
@@ -856,9 +869,10 @@ private struct BandRow: View, Equatable {
         if let pct = band.battery {
             HStack(spacing: 2) {
                 Image(systemName: Self.batterySymbol(for: pct))
+                    .foregroundStyle(batteryIconColor(for: pct))
                 Text("\(pct)%")
+                    .foregroundStyle(batteryTextColor)
             }
-            .foregroundStyle(batteryColor(for: pct))
         }
     }
 
@@ -872,9 +886,16 @@ private struct BandRow: View, Equatable {
         }
     }
 
-    private func batteryColor(for pct: Int) -> Color {
+    private func batteryIconColor(for pct: Int) -> Color {
         if !band.isReachable || band.isLost { return SoteriaDesign.unavailable }
-        return pct < 20 ? SoteriaDesign.emergency : SoteriaDesign.normal
+        if pct <= 20 { return .red }
+        if pct > 80 { return .green }
+        return .primary
+    }
+
+    private var batteryTextColor: Color {
+        if !band.isReachable || band.isLost { return SoteriaDesign.unavailable }
+        return .primary
     }
 
     static func formatDuration(_ seconds: Int) -> String {

@@ -8,7 +8,8 @@
 //
 //  DESIGN: mirrors the app's list rows so the lock screen reads as the same
 //  product — `dot.radiowaves.left.and.right` as the scanning/signal glyph,
-//  "N/10" in a monospaced caption colored by the shared blue/grey signal
+//  "N/10" in a monospaced caption colored by the shared red/orange/green
+//  signal
 //  scale, blue as the app accent (turns red while any band is in
 //  SOS — the count itself is deliberately not shown).
 //

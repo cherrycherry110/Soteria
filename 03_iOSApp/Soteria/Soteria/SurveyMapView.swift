@@ -123,7 +123,6 @@ struct SurveyMapView: View {
                 notLocalizedSheet
                     .presentationDetents([.fraction(0.4), .large])
                     .presentationDragIndicator(.visible)
-                    .presentationBackground(.clear)
                     .presentationContentInteraction(.scrolls)
             }
     }
@@ -537,6 +536,7 @@ struct SurveyMapView: View {
                 }
                 .buttonStyle(.glass)
                 .buttonBorderShape(.circle)
+                .tint(.primary)
                 .accessibilityLabel("Reset map view")
             }
             if survey.northAngle != nil {
@@ -584,6 +584,7 @@ struct SurveyMapView: View {
                 .frame(height: 42)
             }
             .buttonStyle(.glass)
+            .tint(.primary)
             .padding(.leading, 12)
             .padding(.bottom, 12)
         }
@@ -611,11 +612,9 @@ struct SurveyMapView: View {
                 }
                 .padding(SoteriaDesign.pagePadding)
             }
-            .background { SoteriaBackdrop() }
             .navigationTitle("Not Localized")
             .navigationBarTitleDisplayMode(.inline)
         }
-        .soteriaGlassCard(radius: 28)
     }
 
     private func toggleNotLocalized(_ id: String) {

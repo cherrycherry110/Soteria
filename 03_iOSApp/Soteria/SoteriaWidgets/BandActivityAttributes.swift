@@ -28,6 +28,10 @@ extension BandActivityAttributes {
     /// can't see ContentView.swift, so the thresholds are duplicated here.
     /// Keep the two in sync.
     static func signalColor(bars: Int) -> Color {
-        bars <= 2 ? .gray : .blue
+        switch bars {
+        case ...3: return .red
+        case ...6: return .orange
+        default:   return .green
+        }
     }
 }

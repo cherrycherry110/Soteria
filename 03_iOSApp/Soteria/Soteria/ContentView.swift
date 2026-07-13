@@ -13,8 +13,8 @@ import CoreBluetooth
 // self-identifying.
 enum BuildInfo {
     static let stage   = "ALPHA"
-    static let version = "4.8"
-    static let date    = "2026-07-13 20:06"
+    static let version = "4.9"
+    static let date    = "2026-07-13 20:22"
 }
 
 enum BandSortOption: String, CaseIterable, Identifiable {
@@ -104,6 +104,7 @@ struct ContentView: View {
                                 beginPeopleReportExport()
                             } label: {
                                 Label("People report", systemImage: "person.2.fill")
+                                    .foregroundStyle(.primary)
                             }
                             .disabled(scanner.bands.isEmpty)
 
@@ -111,6 +112,7 @@ struct ContentView: View {
                                 beginCollectedDataExport()
                             } label: {
                                 Label("Collected map data", systemImage: "map.fill")
+                                    .foregroundStyle(.primary)
                             }
                             .disabled(!survey.debugLog.hasData)
                         } label: {
@@ -118,8 +120,10 @@ struct ContentView: View {
                                 ProgressView()
                             } else {
                                 Image(systemName: "square.and.arrow.up")
+                                    .foregroundStyle(.primary)
                             }
                         }
+                        .tint(.primary)
                         .disabled((scanner.bands.isEmpty && !survey.debugLog.hasData) || isExporting)
                         .accessibilityLabel("Share report or collected map data")
                     }
@@ -149,7 +153,9 @@ struct ContentView: View {
                             showRefreshConfirmation = true
                         } label: {
                             Image(systemName: "arrow.clockwise")
+                                .foregroundStyle(.primary)
                         }
+                        .tint(.primary)
                         .accessibilityLabel("Refresh list")
                     }
                 }
@@ -228,6 +234,7 @@ struct ContentView: View {
                 }
                 .buttonStyle(.glass)
                 .buttonBorderShape(.circle)
+                .tint(.primary)
                 .accessibilityLabel(viewMode == .list ? "Show localization map" : "Show band list")
                 .padding(.trailing, 16)
                 .padding(.bottom, 12)
@@ -311,12 +318,15 @@ struct ContentView: View {
             Picker("Sort by", selection: $sortOption) {
                 ForEach(BandSortOption.allCases) { option in
                     Label(option.rawValue, systemImage: option.icon)
+                        .foregroundStyle(.primary)
                         .tag(option)
                 }
             }
         } label: {
             Image(systemName: "arrow.up.arrow.down")
+                .foregroundStyle(.primary)
         }
+        .tint(.primary)
         .accessibilityLabel("Sort by \(sortOption.rawValue)")
     }
 
@@ -464,7 +474,11 @@ enum SignalScale {
     }
 
     static func color(bars: Int) -> Color {
-        bars <= 2 ? SoteriaDesign.unavailable : SoteriaDesign.normal
+        switch bars {
+        case ...3: return .red
+        case ...6: return .orange
+        default:   return .green
+        }
     }
 }
 
@@ -537,7 +551,7 @@ struct BandRow: View {
                         .foregroundStyle(signalColor)
                     signalLabel
                         .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(signalTextColor)
                         .fixedSize()
                 }
             }
@@ -555,6 +569,7 @@ struct BandRow: View {
                             HStack(spacing: 4) {
                                 Text("ID")
                                     .foregroundStyle(.secondary)
+                                    .fontWeight(isExpanded ? .bold : .regular)
                                 Text(serialNumber)
                             }
                         }
@@ -593,6 +608,7 @@ struct BandRow: View {
                 }
                 .buttonStyle(.glass)
                 .buttonBorderShape(.circle)
+                .tint(SoteriaDesign.normal)
                 .accessibilityLabel("Find \(band.name)")
             }
 
@@ -618,7 +634,7 @@ struct BandRow: View {
             VStack(alignment: .leading, spacing: 4) {
                 Label(identity.name, systemImage: "person.fill")
                     .font(.subheadline.weight(.medium))
-                Text("ID \(serialNumber)")
+                (Text("ID").bold() + Text(" \(serialNumber)"))
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
                 Text(Self.identityDetail(for: identity))
@@ -697,6 +713,11 @@ struct BandRow: View {
     private var signalColor: Color {
         if !band.isReachable || band.isLost { return SoteriaDesign.unavailable }
         return SignalScale.color(bars: signalBars)
+    }
+
+    private var signalTextColor: Color {
+        if !band.isReachable || band.isLost { return SoteriaDesign.unavailable }
+        return .primary
     }
 
     // Strip the firmware-side "SOTE-" prefix so the headline shows just the
@@ -840,9 +861,10 @@ struct BandRow: View {
         if let pct = band.battery {
             HStack(spacing: 2) {
                 Image(systemName: Self.batterySymbol(for: pct))
+                    .foregroundStyle(batteryIconColor(for: pct))
                 Text("\(pct)%")
+                    .foregroundStyle(batteryTextColor)
             }
-            .foregroundStyle(batteryColor(for: pct))
         }
     }
 
@@ -856,9 +878,16 @@ struct BandRow: View {
         }
     }
 
-    private func batteryColor(for pct: Int) -> Color {
+    private func batteryIconColor(for pct: Int) -> Color {
         if !band.isReachable || band.isLost { return SoteriaDesign.unavailable }
-        return pct < 20 ? SoteriaDesign.emergency : SoteriaDesign.normal
+        if pct <= 20 { return .red }
+        if pct > 80 { return .green }
+        return .primary
+    }
+
+    private var batteryTextColor: Color {
+        if !band.isReachable || band.isLost { return SoteriaDesign.unavailable }
+        return .primary
     }
 }
 

@@ -3,8 +3,9 @@ import SwiftUI
 /// Shared visual language for every rescuer-facing surface.
 ///
 /// Semantic colours are intentionally small and strict:
-/// red = SOS/destructive, blue = STBY/normal action, purple = mesh,
-/// grey = unavailable/lost. Liquid Glass is system-rendered so Reduce
+/// red = SOS/danger/destructive, blue = operational emphasis, purple = mesh,
+/// grey = unavailable/lost. Ordinary controls keep the system primary colour.
+/// Liquid Glass is system-rendered so Reduce
 /// Transparency and the other accessibility appearance preferences remain
 /// authoritative.
 enum SoteriaDesign {

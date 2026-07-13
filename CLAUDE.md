@@ -422,12 +422,18 @@ iOS delivers one packet per peripheral and byte changes stop arriving).
   via `.sheet(item:)`, an `isExporting` spinner covering the gap. The entry point is a native
   `Menu` (not a confirmation dialog), so the toolbar share bubble expands/morphs like Sort.
 
-### App design identity (Soteria v4.8 / Inject v1.9)
+### App design identity (Soteria v4.9 / Inject v2.0)
 
 - `SoteriaDesign.swift` exists in each app target and is the visual contract: **red** is only
-  SOS, destructive, or genuinely dangerous; **blue** is STBY and normal action; **purple** is
-  mesh; **grey** is lost/unavailable. Keep the Live Activity's duplicated signal palette in
-  sync (`BandActivityAttributes.signalColor`).
+  SOS, destructive, or genuinely dangerous; **blue** is reserved for operational emphasis
+  (including STBY/SETUP, primary injection workflow, and the locator bell); **purple** is mesh;
+  **grey** is lost/unavailable. Ordinary toolbar/glass controls and menu symbols use the system
+  primary colour rather than inheriting a global blue tint. The direct-signal scale is the
+  intentional exception: 0-3 red, 4-6 orange, 7-10 green, grey when lost. Its `N/10` text is
+  primary while live and grey only when lost. Keep the Live Activity's duplicated thresholds in
+  sync (`BandActivityAttributes.signalColor`). The battery **icon** is red at <=20%, primary at
+  21-80%, green above 80%, and grey when the band is lost; its percentage stays primary while
+  live and greys only when lost.
 - Both main lists are `ScrollView`/`LazyVStack` collections of the canonical
   `.soteriaBandBubble()` treatment. Do not regress them to plain table rows. App-specific row
   content still differs, but the outer padding, radius, and glass are shared.
@@ -439,7 +445,7 @@ iOS delivers one packet per peripheral and byte changes stop arriving).
   navigation/toolbars, alerts, menus, sheets, pickers, and date controls stay native so iOS owns
   their Liquid Glass behavior.
 
-### Sole map UI (Soteria v4.8)
+### Sole map UI (Soteria v4.9)
 
 - Unavailable until at least one band reports ACTIVE/SOS; map/list switch is a floating 50 pt
   bottom-right button. `MeshMapView.swift` was removed in v4.6; `SurveyMapView` is the only map
@@ -452,7 +458,9 @@ iOS delivers one packet per peripheral and byte changes stop arriving).
   ≤20 m**; passing latches into `SurveyEngine.localizedIDs`. Mesh-only/ambiguous/low-confidence/
   under-sampled bands stay off-map behind a glass **Not Localized** button. It opens a native
   bottom sheet at `.fraction(0.4)` (and `.large`) with scrolling canonical band bubbles plus the
-  localization reason; it is no longer an inline disclosure panel.
+  localization reason; it is no longer an inline disclosure panel. Do not wrap the sheet's root
+  `NavigationStack` in another `soteriaGlassCard`: the native sheet is already the outer glass
+  surface, and a second wrapper creates a visibly nested bubble.
 - A localized person is never removed because its radio dies: position stays, bubble greys, a
   compact last-seen timer replaces the icon. A confirmed movement revokes the latch and
   re-promotes only if the recent-only estimate independently re-passes the gate; an AR frame
@@ -562,7 +570,9 @@ v4.0→v4.5 tuning history is not retold here — per-log field-test analysis li
   legacy `BAND-`) to the six-hex serial. Restored/already-running CoreBluetooth scans reconcile
   the published `isScanning` flag (same fix in Soteria).
 - Inject uses the same glass bubble list, backdrop, native glass buttons, and semantic palette as
-  Soteria. Reset/clear remain red; Start Injection, Inject, completed state, and STBY remain blue.
+  Soteria. Reset/clear remain red; Start Injection, Inject, completed state, and STBY remain blue;
+  ordinary controls remain primary, and the ping bell is explicitly blue. In both apps the `ID`
+  label becomes bold when its band bubble is expanded.
 - Identity writes don't show "Saved" from the GATT callback alone: the Injector waits for the
   band's own advert to transition INJECT→STANDBY with the expected identity-present bit (set for
   inject/update, clear for wipe); no durable confirmation within 10 s = retryable failure (covers
