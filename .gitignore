@@ -1,5 +1,7 @@
-# --- Manual snapshots: git history replaces these ---
-Backups/
+# --- Manual pre-GitHub snapshots (root only): archived outside git; git history
+# --- only covers post-2026-07-13 — pre-migration states exist ONLY in the
+# --- Dropbox archive copy (Windows: C:\Users\tompr\Dropbox\02_Coding\Backups)
+/Backups/
 
 # --- PlatformIO / firmware build output ---
 **/.pio/
@@ -12,11 +14,14 @@ Backups/
 **/__pycache__/
 *.pyc
 
-# --- Xcode ---
+# --- Xcode (anchored to the app trees so a future source dir named
+# --- "build"/"Backups" elsewhere can't be silently swallowed) ---
 **/xcuserdata/
 *.xcuserstate
-DerivedData/
-build/
+/03_iOSApp/**/DerivedData/
+/03_iOSApp/**/build/
+/04_SoteriaInject/**/DerivedData/
+/04_SoteriaInject/**/build/
 
 # --- Machine-local Claude Code settings ---
 .claude/settings.local.json

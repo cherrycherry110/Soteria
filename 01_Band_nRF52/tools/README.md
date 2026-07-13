@@ -11,9 +11,11 @@ verify the BNDN/BNDI starvation fix (the 5 s guarantee deadlines); keep for the 
   timestamp and per-originator packet-type counts at the end. Good for verifying emission
   cadence (e.g. BNDN every ~3 s per band, BNDI fragments cycling) under relay load.
 
-**Offset note:** CoreBluetooth/bleak strips the 2-byte company ID (0xFFFF) from manufacturer
-data, so all offsets in these scripts are **2 less** than the on-air tables in CLAUDE.md
-(`m[0:4]` = magic, BAND state at `m[4]`, mesh header from `m[10]`). Not a contract mismatch.
+**Offset note:** **bleak** strips the 2-byte company ID (0xFFFF) from manufacturer data (it
+becomes the `manufacturer_data` dict key), so all offsets in these scripts are **2 less** than
+the on-air tables in CLAUDE.md (`m[0:4]` = magic, BAND state at `m[4]`, mesh header from
+`m[10]`). Not a contract mismatch — and note this is bleak's normalization, NOT CoreBluetooth's:
+the iOS apps receive the company ID in-payload and use the on-air table offsets unchanged.
 
 Run with cwd outside the Proton tree (see CLAUDE.md / memory: Proton dir enumeration EPERMs),
 e.g. `cd /tmp && <venv>/bin/python "<this folder>/mesh_sniff_long.py"`. macOS will prompt for

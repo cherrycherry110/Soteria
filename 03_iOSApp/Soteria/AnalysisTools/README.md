@@ -31,8 +31,8 @@ measurably regress on real walks replayed causally.
 - `analyze1347.py` — per-board diagnostics of the 1347 log (packet rates, RSSI distributions,
   fitted P0/n, solve stability). Source of the "ESP32-C3 super mini receives 10–20 dB quieter
   than nRF52840" finding.
-- `FieldLogs/` — the four ground-truthing walks (durable copies; originals were AirDrops in
-  `~/Downloads/`, the 15xx pair also lives in `02_Coding/Real World Data/`):
+- `FieldLogs/` — the four ground-truthing walks (canonical, durable copies; originals were
+  AirDrops in `~/Downloads/`):
   - `Soteria-SurveyLog_2026-07-13_1325.jsonl` — 162 s / 63 m / 4 bands. The v4.3 tuning log
     (identifiability-ridge diagnosis, nPriorWeight 8→24).
   - `Soteria-SurveyLog_2026-07-13_1347.jsonl` — 206 s / 87 m / 4 bands. The v4.3 validation +
