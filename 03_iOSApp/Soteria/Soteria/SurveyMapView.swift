@@ -4,7 +4,7 @@
 //
 //  The app's only map: an auto-starting metric localization view. A person is
 //  promoted onto the map only after SurveyEngine has latched a confident,
-//  direct fix. Everyone else stays in the bottom "Not Localized" disclosure.
+//  direct fix. Everyone else stays in the bottom "Not Localized" glass sheet.
 //  Located people remain at their last position after radio loss and turn
 //  grey with a live last-seen timer inside their bubble.
 //
@@ -26,8 +26,50 @@ private enum SurveyMapStyle {
 private final class SurveyViewport {
     var fitCenter = CGPoint.zero
     var fitScale: CGFloat = 20
+    var hasFit = false
     var locked = false
     var size = CGSize.zero
+}
+
+/// Presentation-only interpolation. SurveyEngine keeps authoritative raw
+/// evidence; this model turns its 10 Hz pose publications into a fluid 60 Hz
+/// map without changing any localization samples or exports.
+private final class SurveyMapMotion {
+    var phonePosition = CGPoint.zero
+    var phoneHeading: CGFloat?
+    var mapRotation: CGFloat = 0
+    var lastFrame: Date?
+
+    func step(at date: Date, targetPosition: CGPoint, targetHeading: CGFloat?,
+              targetRotation: CGFloat) -> TimeInterval {
+        guard let previous = lastFrame else {
+            phonePosition = targetPosition
+            phoneHeading = targetHeading
+            mapRotation = targetRotation
+            lastFrame = date
+            return 1.0 / 60.0
+        }
+        let dt = min(0.1, max(1.0 / 240.0, date.timeIntervalSince(previous)))
+        lastFrame = date
+        let positionBlend = CGFloat(1 - exp(-dt / 0.16))
+        let angleBlend = CGFloat(1 - exp(-dt / 0.11))
+        phonePosition.x += (targetPosition.x - phonePosition.x) * positionBlend
+        phonePosition.y += (targetPosition.y - phonePosition.y) * positionBlend
+        if let targetHeading {
+            phoneHeading = blendAngle(phoneHeading ?? targetHeading,
+                                      targetHeading, amount: angleBlend)
+        } else {
+            phoneHeading = nil
+        }
+        mapRotation = blendAngle(mapRotation, targetRotation, amount: angleBlend)
+        return dt
+    }
+
+    private func blendAngle(_ current: CGFloat, _ target: CGFloat,
+                            amount: CGFloat) -> CGFloat {
+        let delta = atan2(sin(target - current), cos(target - current))
+        return current + delta * amount
+    }
 }
 
 struct SurveyMapView: View {
@@ -35,6 +77,7 @@ struct SurveyMapView: View {
     @ObservedObject var survey: SurveyEngine
 
     @State private var viewport = SurveyViewport()
+    @State private var motion = SurveyMapMotion()
     @State private var zoom: CGFloat = 1
     @State private var pan: CGSize = .zero
     @State private var lastDrag: CGSize?
@@ -43,6 +86,9 @@ struct SurveyMapView: View {
     @State private var selectedID: String?
     @State private var cardExpanded = true
     @State private var showNotLocalized = false
+    @State private var notLocalizedExpanded: Set<String> = []
+    private enum OrientationMode: Equatable { case northUp, headingUp }
+    @State private var orientationMode: OrientationMode = .northUp
 
     private var bandsByID: [String: DiscoveredBand] {
         Dictionary(uniqueKeysWithValues: scanner.bands.map { ($0.id, $0) })
@@ -65,13 +111,20 @@ struct SurveyMapView: View {
 
     var body: some View {
         mapCanvas
-            .background(Color(.systemGroupedBackground))
+            .background { SoteriaBackdrop() }
             .overlay(alignment: .top) { statusBar }
             .overlay(alignment: .topTrailing) { sideControls }
-            .overlay(alignment: .bottomLeading) { notLocalizedPanel }
+            .overlay(alignment: .bottomLeading) { notLocalizedButton }
             .overlay(alignment: .bottom) { selectionCard }
             .onAppear {
                 if survey.phase == .idle { survey.start(scanner: scanner) }
+            }
+            .sheet(isPresented: $showNotLocalized) {
+                notLocalizedSheet
+                    .presentationDetents([.fraction(0.4), .large])
+                    .presentationDragIndicator(.visible)
+                    .presentationBackground(.clear)
+                    .presentationContentInteraction(.scrolls)
             }
     }
 
@@ -88,23 +141,32 @@ struct SurveyMapView: View {
         let s = viewport.fitScale * zoom
         let c = CGPoint(x: viewport.size.width / 2 + pan.width,
                         y: viewport.size.height / 2 + pan.height)
-        return CGPoint(x: c.x + (p.x - viewport.fitCenter.x) * s,
-                       y: c.y - (p.y - viewport.fitCenter.y) * s)
+        let dx = p.x - viewport.fitCenter.x
+        let dy = p.y - viewport.fitCenter.y
+        let cosR = cos(motion.mapRotation)
+        let sinR = sin(motion.mapRotation)
+        let rx = dx * cosR - dy * sinR
+        let ry = dx * sinR + dy * cosR
+        return CGPoint(x: c.x + rx * s, y: c.y - ry * s)
     }
 
     private func mapPoint(_ screen: CGPoint) -> CGPoint {
         let s = viewport.fitScale * zoom
         let c = CGPoint(x: viewport.size.width / 2 + pan.width,
                         y: viewport.size.height / 2 + pan.height)
-        return CGPoint(x: viewport.fitCenter.x + (screen.x - c.x) / s,
-                       y: viewport.fitCenter.y - (screen.y - c.y) / s)
+        let rx = (screen.x - c.x) / s
+        let ry = -(screen.y - c.y) / s
+        let cosR = cos(motion.mapRotation)
+        let sinR = sin(motion.mapRotation)
+        return CGPoint(x: viewport.fitCenter.x + rx * cosR + ry * sinR,
+                       y: viewport.fitCenter.y - rx * sinR + ry * cosR)
     }
 
-    private func updateFit(size: CGSize) {
+    private func updateFit(size: CGSize, frameInterval: TimeInterval) {
         viewport.size = size
         guard !viewport.locked else { return }
-        var minX = survey.phonePosition.x - 2, maxX = survey.phonePosition.x + 2
-        var minY = survey.phonePosition.y - 2, maxY = survey.phonePosition.y + 2
+        var minX = motion.phonePosition.x - 2, maxX = motion.phonePosition.x + 2
+        var minY = motion.phonePosition.y - 2, maxY = motion.phonePosition.y + 2
         func include(_ p: CGPoint, margin: CGFloat = 0) {
             minX = min(minX, p.x - margin); maxX = max(maxX, p.x + margin)
             minY = min(minY, p.y - margin); maxY = max(maxY, p.y + margin)
@@ -114,21 +176,57 @@ struct SurveyMapView: View {
                     margin: estimate.sigmaMajor * BandLocationEstimate.k95)
         }
         let pad: CGFloat = 3
-        let w = maxX - minX + pad * 2
-        let h = maxY - minY + pad * 2
-        viewport.fitCenter = CGPoint(x: (minX + maxX) / 2, y: (minY + maxY) / 2)
-        viewport.fitScale = min(150, max(3, min(size.width / w,
-                                               (size.height - 150) / h)))
+        let boundsCenter = CGPoint(x: (minX + maxX) / 2, y: (minY + maxY) / 2)
+        // Heading-up behaves like a navigation map: rotate around the phone,
+        // not around a distant victim/bounds midpoint. The scale still fits
+        // all current evidence where practical.
+        let targetCenter = orientationMode == .headingUp ? motion.phonePosition : boundsCenter
+        let w = max(abs(maxX - targetCenter.x), abs(minX - targetCenter.x)) * 2 + pad * 2
+        let h = max(abs(maxY - targetCenter.y), abs(minY - targetCenter.y)) * 2 + pad * 2
+        let cosR = abs(cos(motion.mapRotation))
+        let sinR = abs(sin(motion.mapRotation))
+        let rotatedWidth = w * cosR + h * sinR
+        let rotatedHeight = w * sinR + h * cosR
+        let targetScale = min(150, max(3, min(size.width / rotatedWidth,
+                                              (size.height - 150) / rotatedHeight)))
+        guard viewport.hasFit else {
+            viewport.fitCenter = targetCenter
+            viewport.fitScale = targetScale
+            viewport.hasFit = true
+            return
+        }
+        // Auto-fit used to snap on every 10 Hz pose publish, moving the whole
+        // map in little steps while walking. Ease the camera independently of
+        // the evidence and keep gestures immediate once the user takes over.
+        let blend = CGFloat(1 - exp(-frameInterval / 0.28))
+        viewport.fitCenter.x += (targetCenter.x - viewport.fitCenter.x) * blend
+        viewport.fitCenter.y += (targetCenter.y - viewport.fitCenter.y) * blend
+        viewport.fitScale += (targetScale - viewport.fitScale) * blend
     }
 
     // MARK: - Canvas and gestures
 
+    private var targetMapRotation: CGFloat {
+        switch orientationMode {
+        case .northUp:
+            guard let north = survey.northAngle else { return 0 }
+            return .pi / 2 - north
+        case .headingUp:
+            guard let heading = survey.phoneHeading else { return 0 }
+            return .pi / 2 - heading
+        }
+    }
+
     private var mapCanvas: some View {
-        GeometryReader { geo in
-            TimelineView(.periodic(from: .now, by: 0.15)) { timeline in
+        GeometryReader { _ in
+            TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { timeline in
                 Canvas { context, size in
                     let now = timeline.date
-                    updateFit(size: size)
+                    let dt = motion.step(at: now,
+                                         targetPosition: survey.phonePosition,
+                                         targetHeading: survey.phoneHeading,
+                                         targetRotation: targetMapRotation)
+                    updateFit(size: size, frameInterval: dt)
                     drawGrid(context: context, size: size)
                     drawRangeRings(context: context, size: size)
                     drawEstimates(context: context, now: now)
@@ -182,6 +280,7 @@ struct SurveyMapView: View {
             pan = .zero
         }
         viewport.locked = false
+        viewport.hasFit = false
         lastDrag = nil
         lastPinch = nil
     }
@@ -206,23 +305,31 @@ struct SurveyMapView: View {
         guard s > 0.5 else { return }
         let candidates: [CGFloat] = [1, 2, 5, 10, 20, 50, 100]
         guard let spacing = candidates.first(where: { $0 * s >= 40 }) else { return }
-        let topLeft = mapPoint(.zero)
-        let bottomRight = mapPoint(CGPoint(x: size.width, y: size.height))
+        let corners = [
+            mapPoint(.zero),
+            mapPoint(CGPoint(x: size.width, y: 0)),
+            mapPoint(CGPoint(x: 0, y: size.height)),
+            mapPoint(CGPoint(x: size.width, y: size.height))
+        ]
+        let minX = corners.map(\.x).min() ?? 0
+        let maxX = corners.map(\.x).max() ?? 0
+        let minY = corners.map(\.y).min() ?? 0
+        let maxY = corners.map(\.y).max() ?? 0
         let color = Color(.systemGray4).opacity(0.5)
-        var x = (topLeft.x / spacing).rounded(.down) * spacing
-        while x <= bottomRight.x {
+        var x = (minX / spacing).rounded(.down) * spacing
+        while x <= maxX {
             var path = Path()
-            path.move(to: screenPoint(CGPoint(x: x, y: topLeft.y)))
-            path.addLine(to: screenPoint(CGPoint(x: x, y: bottomRight.y)))
+            path.move(to: screenPoint(CGPoint(x: x, y: minY)))
+            path.addLine(to: screenPoint(CGPoint(x: x, y: maxY)))
             context.stroke(path, with: .color(color),
                            lineWidth: max(0.35, 0.5 * visualScale))
             x += spacing
         }
-        var y = (bottomRight.y / spacing).rounded(.down) * spacing
-        while y <= topLeft.y {
+        var y = (minY / spacing).rounded(.down) * spacing
+        while y <= maxY {
             var path = Path()
-            path.move(to: screenPoint(CGPoint(x: topLeft.x, y: y)))
-            path.addLine(to: screenPoint(CGPoint(x: bottomRight.x, y: y)))
+            path.move(to: screenPoint(CGPoint(x: minX, y: y)))
+            path.addLine(to: screenPoint(CGPoint(x: maxX, y: y)))
             context.stroke(path, with: .color(color),
                            lineWidth: max(0.35, 0.5 * visualScale))
             y += spacing
@@ -232,7 +339,7 @@ struct SurveyMapView: View {
     /// Decorative range rings from the retired topology map, now centered on
     /// the survey phone position. They provide depth without drawing a trail.
     private func drawRangeRings(context: GraphicsContext, size: CGSize) {
-        let phone = screenPoint(survey.phonePosition)
+        let phone = screenPoint(motion.phonePosition)
         let spacing = SurveyMapStyle.ringSpacing * visualScale
         var radius = spacing
         let reach = hypot(size.width, size.height)
@@ -240,7 +347,7 @@ struct SurveyMapView: View {
             let rect = CGRect(x: phone.x - radius, y: phone.y - radius,
                               width: radius * 2, height: radius * 2)
             context.stroke(Path(ellipseIn: rect),
-                           with: .color(.blue.opacity(SurveyMapStyle.ringOpacity)),
+                           with: .color(SoteriaDesign.normal.opacity(SurveyMapStyle.ringOpacity)),
                            lineWidth: max(0.5, visualScale))
             radius += spacing
         }
@@ -253,7 +360,7 @@ struct SurveyMapView: View {
             guard let band = bandsByID[estimate.id] else { continue }
             let center = screenPoint(estimate.position)
             let disconnected = band.isLost || !band.isReachable
-            let color: Color = disconnected ? Color(.systemGray) : .red
+            let color = disconnected ? SoteriaDesign.unavailable : SoteriaDesign.emergency
 
             let k = BandLocationEstimate.k95
             let nodeRadius = SurveyMapStyle.nodeRadius * symbolScale
@@ -261,7 +368,7 @@ struct SurveyMapView: View {
             let ry = max(estimate.sigmaMinor * k * mapScale, nodeRadius)
             context.drawLayer { layer in
                 layer.translateBy(x: center.x, y: center.y)
-                layer.rotate(by: .radians(-estimate.orientation))
+                layer.rotate(by: .radians(-(estimate.orientation + motion.mapRotation)))
                 let rect = CGRect(x: -rx, y: -ry, width: rx * 2, height: ry * 2)
                 layer.fill(Path(ellipseIn: rect), with: .color(color.opacity(0.13)))
                 layer.stroke(Path(ellipseIn: rect),
@@ -328,26 +435,26 @@ struct SurveyMapView: View {
     }
 
     private func drawPhone(context: GraphicsContext) {
-        let p = screenPoint(survey.phonePosition)
+        let p = screenPoint(motion.phonePosition)
         let scale = visualScale
-        if let heading = survey.phoneHeading {
-            let a = -heading
+        if let heading = motion.phoneHeading {
+            let a = -(heading + motion.mapRotation)
             var wedge = Path()
             wedge.move(to: p)
             wedge.addArc(center: p, radius: 30 * scale,
                          startAngle: .radians(a - 0.45),
                          endAngle: .radians(a + 0.45), clockwise: false)
             wedge.closeSubpath()
-            context.fill(wedge, with: .color(.blue.opacity(0.22)))
+            context.fill(wedge, with: .color(SoteriaDesign.normal.opacity(0.22)))
         }
 
         let radius = SurveyMapStyle.nodeRadius * scale
         let disc = Path(ellipseIn: CGRect(x: p.x - radius, y: p.y - radius,
                                           width: radius * 2, height: radius * 2))
         context.drawLayer { layer in
-            layer.addFilter(.shadow(color: Color.blue.opacity(0.3),
+            layer.addFilter(.shadow(color: SoteriaDesign.normal.opacity(0.3),
                                     radius: 8 * scale, y: 2 * scale))
-            layer.fill(disc, with: .color(.blue))
+            layer.fill(disc, with: .color(SoteriaDesign.normal))
         }
         context.stroke(disc, with: .color(.white),
                        lineWidth: SurveyMapStyle.nodeBorder * scale)
@@ -402,15 +509,7 @@ struct SurveyMapView: View {
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
-                    .background(.regularMaterial, in: Capsule())
-                if survey.phase == .running, let started = survey.startedAt {
-                    Text(started, style: .timer)
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(.regularMaterial, in: Capsule())
-                }
+                    .glassEffect(.regular, in: Capsule())
                 Spacer()
             }
             if let hint = survey.statusHint {
@@ -419,7 +518,7 @@ struct SurveyMapView: View {
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 4)
-                    .background(.regularMaterial, in: Capsule())
+                    .glassEffect(.regular, in: Capsule())
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
@@ -434,66 +533,98 @@ struct SurveyMapView: View {
                 Button { resetViewport() } label: {
                     Image(systemName: "viewfinder")
                         .font(.system(size: 17, weight: .medium))
-                        .padding(10)
-                        .background(.regularMaterial, in: Circle())
-                        .overlay(Circle().strokeBorder(.quaternary))
+                        .frame(width: 42, height: 42)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.glass)
+                .buttonBorderShape(.circle)
                 .accessibilityLabel("Reset map view")
             }
-            if let north = survey.northAngle {
-                Image(systemName: "location.north.fill")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(.red)
-                    .rotationEffect(.radians(Double(.pi / 2 - north)))
-                    .padding(9)
-                    .background(.regularMaterial, in: Circle())
-                    .overlay(Circle().strokeBorder(.quaternary))
-                    .accessibilityLabel("North direction")
+            if survey.northAngle != nil {
+                Button {
+                    withAnimation(.smooth(duration: 0.3)) {
+                        orientationMode = orientationMode == .northUp ? .headingUp : .northUp
+                    }
+                } label: {
+                    Image(systemName: "location.north.fill")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(SoteriaDesign.emergency)
+                        .rotationEffect(.radians(Double(northArrowRotation)))
+                        .frame(width: 42, height: 42)
+                }
+                .buttonStyle(.glass)
+                .buttonBorderShape(.circle)
+                .accessibilityLabel(orientationMode == .northUp
+                    ? "North up. Switch to heading up"
+                    : "Heading up. Switch to north up")
+                .accessibilityValue(orientationMode == .northUp ? "North up" : "Heading up")
             }
         }
         .padding(.trailing, 12)
         .padding(.top, 72)
     }
 
+    private var northArrowRotation: CGFloat {
+        guard let north = survey.northAngle else { return 0 }
+        return .pi / 2 - (north + motion.mapRotation)
+    }
+
     @ViewBuilder
-    private var notLocalizedPanel: some View {
+    private var notLocalizedButton: some View {
         if !notLocalizedBands.isEmpty {
-            DisclosureGroup(isExpanded: $showNotLocalized) {
-                VStack(alignment: .leading, spacing: 8) {
-                    ForEach(notLocalizedBands) { band in
-                        HStack(alignment: .firstTextBaseline, spacing: 8) {
-                            Text(mapLabel(for: band))
-                                .font(.caption.weight(.semibold))
-                                .lineLimit(1)
-                            Spacer(minLength: 8)
-                            Text(notLocalizedReason(for: band))
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                                .multilineTextAlignment(.trailing)
-                        }
-                    }
-                }
-                .padding(.top, 8)
-            } label: {
+            Button { showNotLocalized = true } label: {
                 HStack(spacing: 7) {
                     Image(systemName: "location.slash.fill")
                     Text("Not Localized")
                         .fontWeight(.semibold)
-                    Spacer()
                     Text("\(notLocalizedBands.count)")
                         .foregroundStyle(.secondary)
                 }
                 .font(.caption)
+                .padding(.horizontal, 14)
+                .frame(height: 42)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-            .frame(width: 240)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
-            .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(.quaternary))
-            .shadow(color: .black.opacity(0.12), radius: 7, y: 2)
+            .buttonStyle(.glass)
             .padding(.leading, 12)
             .padding(.bottom, 12)
+        }
+    }
+
+    private var notLocalizedSheet: some View {
+        NavigationStack {
+            ScrollView {
+                LazyVStack(spacing: 12) {
+                    ForEach(notLocalizedBands) { band in
+                        VStack(alignment: .leading, spacing: 8) {
+                            BandRow(
+                                band: band,
+                                isExpanded: notLocalizedExpanded.contains(band.id),
+                                onTap: { toggleNotLocalized(band.id) },
+                                onSearch: { scanner.blink(band: band) }
+                            )
+                            Label(notLocalizedReason(for: band), systemImage: "scope")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .padding(.leading, 56)
+                        }
+                        .soteriaBandBubble()
+                    }
+                }
+                .padding(SoteriaDesign.pagePadding)
+            }
+            .background { SoteriaBackdrop() }
+            .navigationTitle("Not Localized")
+            .navigationBarTitleDisplayMode(.inline)
+        }
+        .soteriaGlassCard(radius: 28)
+    }
+
+    private func toggleNotLocalized(_ id: String) {
+        withAnimation(.smooth(duration: 0.22)) {
+            if notLocalizedExpanded.contains(id) {
+                notLocalizedExpanded.remove(id)
+            } else {
+                notLocalizedExpanded.insert(id)
+            }
         }
     }
 
@@ -524,9 +655,7 @@ struct SurveyMapView: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
-            .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(.quaternary))
-            .shadow(color: .black.opacity(0.15), radius: 8, y: 2)
+            .soteriaGlassCard()
             .padding(.horizontal, 12)
             .padding(.bottom, 72) // keep the bottom-right list switch reachable
             .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -544,7 +673,8 @@ struct SurveyMapView: View {
                 Label("\(trend.bars)/10 \(warmer ? "warmer" : colder ? "colder" : "steady")",
                       systemImage: warmer ? "arrow.up.right"
                         : colder ? "arrow.down.right" : "arrow.right")
-                    .foregroundStyle(warmer ? .green : colder ? .orange : .secondary)
+                    .foregroundStyle(warmer ? SoteriaDesign.normal
+                        : colder ? SoteriaDesign.unavailable : .secondary)
             }
         }
         .font(.caption2)

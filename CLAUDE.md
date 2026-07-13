@@ -419,19 +419,40 @@ iOS delivers one packet per peripheral and byte changes stop arriving).
   — as `Soteria-Report_<stamp>.md`) or **Collected map data** (survey JSONL). **NOT a
   `ShareLink`** — ShareLink+Transferable froze 10–15 s; instead `SessionReport.writeReportFile`
   writes immediately and a wrapped `UIActivityViewController` (`ActivityShareSheet`) presents
-  via `.sheet(item:)`, an `isExporting` spinner covering the gap.
+  via `.sheet(item:)`, an `isExporting` spinner covering the gap. The entry point is a native
+  `Menu` (not a confirmation dialog), so the toolbar share bubble expands/morphs like Sort.
 
-### Sole map UI (Soteria v4.7)
+### App design identity (Soteria v4.8 / Inject v1.9)
+
+- `SoteriaDesign.swift` exists in each app target and is the visual contract: **red** is only
+  SOS, destructive, or genuinely dangerous; **blue** is STBY and normal action; **purple** is
+  mesh; **grey** is lost/unavailable. Keep the Live Activity's duplicated signal palette in
+  sync (`BandActivityAttributes.signalColor`).
+- Both main lists are `ScrollView`/`LazyVStack` collections of the canonical
+  `.soteriaBandBubble()` treatment. Do not regress them to plain table rows. App-specific row
+  content still differs, but the outer padding, radius, and glass are shared.
+- Prefer native SwiftUI controls and `.buttonStyle(.glass)` / `.glassProminent`. Custom cards use
+  `.glassEffect`; `SoteriaGlassCard` explicitly substitutes an opaque system grouped surface when
+  `accessibilityReduceTransparency` is set. Do not hard-code translucent backgrounds that bypass
+  the user's accessibility setting.
+- `SoteriaBackdrop` is the restrained blue/purple grouped-page background in both apps. System
+  navigation/toolbars, alerts, menus, sheets, pickers, and date controls stay native so iOS owns
+  their Liquid Glass behavior.
+
+### Sole map UI (Soteria v4.8)
 
 - Unavailable until at least one band reports ACTIVE/SOS; map/list switch is a floating 50 pt
   bottom-right button. `MeshMapView.swift` was removed in v4.6; `SurveyMapView` is the only map
   and `SurveyEngine.start(scanner:)` runs automatically on first entry. Switching to the list
   preserves running evidence; Refresh clears it; loss/reset of the final SOS band returns to the
   list and freezes the survey (report/data stay exportable). Visuals: blue sonar rings, red
-  person bubbles, blue `iphone` rescuer bubble; sizes scale with clamped `sqrt(zoom)`.
+  person bubbles, blue `iphone` rescuer bubble; sizes scale with clamped `sqrt(zoom)`. The former
+  visible survey elapsed timer was removed; JSONL timestamps remain for analysis.
 - Localization gate: **≥12 spatial samples, no unresolved mirror ambiguity, 95% confidence radius
   ≤20 m**; passing latches into `SurveyEngine.localizedIDs`. Mesh-only/ambiguous/low-confidence/
-  under-sampled bands stay off-map in the **Not Localized** disclosure with a reason.
+  under-sampled bands stay off-map behind a glass **Not Localized** button. It opens a native
+  bottom sheet at `.fraction(0.4)` (and `.large`) with scrolling canonical band bubbles plus the
+  localization reason; it is no longer an inline disclosure panel.
 - A localized person is never removed because its radio dies: position stays, bubble greys, a
   compact last-seen timer replaces the icon. A confirmed movement revokes the latch and
   re-promotes only if the recent-only estimate independently re-passes the gate; an AR frame
@@ -439,6 +460,13 @@ iOS delivers one packet per peripheral and byte changes stop arriving).
 - SOS labels use compact names (`Arthur Reich` → `A. Reich`); tapping shows the shared `BandRow`;
   non-SOS is ID-only. Gestures are incremental (only deltas — nothing resets at gesture
   boundaries); viewport state is the non-observable `SurveyViewport`.
+- The red compass control is a real button: it toggles **north-up** and **heading-up**. Map points,
+  inverse hit-testing, grid, uncertainty ellipses, and the north arrow share the same rotation.
+  `SurveyEngine` uses Core Location's internal compass as the north authority (and directly for
+  pedometer fallback), circularly filters AR-frame north calibration, and retains ARKit's faster
+  relative camera heading for the live pointer. `SurveyMapMotion` interpolates position, heading,
+  map rotation, and auto-fit on a 60 Hz animation timeline; this is display-only and must never
+  alter solver samples or exported poses.
 - **Two hard-won SwiftUI gotchas (from the retired mesh map — apply to any live map):** (1) hold
   a physics/layout model as `@State`, never a plain `let` — the view struct re-inits on every
   scanner publish (~5 Hz) and a `let` rebuilds the model each time (the map visibly "jumps"
@@ -533,6 +561,8 @@ v4.0→v4.5 tuning history is not retold here — per-log field-test analysis li
   range). Ping (`bell.fill`, `CMD_BLINK`) works in any state. Display IDs strip `SOTE-` (and
   legacy `BAND-`) to the six-hex serial. Restored/already-running CoreBluetooth scans reconcile
   the published `isScanning` flag (same fix in Soteria).
+- Inject uses the same glass bubble list, backdrop, native glass buttons, and semantic palette as
+  Soteria. Reset/clear remain red; Start Injection, Inject, completed state, and STBY remain blue.
 - Identity writes don't show "Saved" from the GATT callback alone: the Injector waits for the
   band's own advert to transition INJECT→STANDBY with the expected identity-present bit (set for
   inject/update, clear for wipe); no durable confirmation within 10 s = retryable failure (covers

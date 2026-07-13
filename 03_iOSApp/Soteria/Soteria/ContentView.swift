@@ -13,8 +13,8 @@ import CoreBluetooth
 // self-identifying.
 enum BuildInfo {
     static let stage   = "ALPHA"
-    static let version = "4.7"
-    static let date    = "2026-07-13 17:34"
+    static let version = "4.8"
+    static let date    = "2026-07-13 20:06"
 }
 
 enum BandSortOption: String, CaseIterable, Identifiable {
@@ -53,7 +53,6 @@ struct ContentView: View {
     // (drives the toolbar spinner + the status bar above the footer).
     @State private var isExporting = false
     @State private var exportedReport: ExportedReport?
-    @State private var showExportOptions = false
     @State private var exportStatusText = "Preparing export…"
 
     private var reachableBands: [DiscoveredBand] {
@@ -100,8 +99,20 @@ struct ContentView: View {
                         // One share entry point for the people report and the
                         // raw collected map data. Both write immediately, then
                         // present the wrapped system share sheet.
-                        Button {
-                            showExportOptions = true
+                        Menu {
+                            Button {
+                                beginPeopleReportExport()
+                            } label: {
+                                Label("People report", systemImage: "person.2.fill")
+                            }
+                            .disabled(scanner.bands.isEmpty)
+
+                            Button {
+                                beginCollectedDataExport()
+                            } label: {
+                                Label("Collected map data", systemImage: "map.fill")
+                            }
+                            .disabled(!survey.debugLog.hasData)
                         } label: {
                             if isExporting {
                                 ProgressView()
@@ -165,17 +176,6 @@ struct ContentView: View {
                 } message: {
                     Text("This clears every discovered band and restarts the scan.")
                 }
-                .confirmationDialog("What would you like to export?",
-                                    isPresented: $showExportOptions,
-                                    titleVisibility: .visible) {
-                    Button("People report") { beginPeopleReportExport() }
-                        .disabled(scanner.bands.isEmpty)
-                    Button("Collected map data") { beginCollectedDataExport() }
-                        .disabled(!survey.debugLog.hasData)
-                    Button("Cancel", role: .cancel) {}
-                } message: {
-                    Text("The people report contains the rescue summary and localized positions. Collected map data exports the raw survey log.")
-                }
                 .sheet(item: $exportedReport,
                        onDismiss: { withAnimation { isExporting = false } }) { report in
                     ActivityShareSheet(url: report.url)
@@ -225,11 +225,9 @@ struct ContentView: View {
                     Image(systemName: viewMode == .list ? "map.fill" : "list.bullet")
                         .font(.system(size: 19, weight: .semibold))
                         .frame(width: 50, height: 50)
-                        .background(.regularMaterial, in: Circle())
-                        .overlay(Circle().strokeBorder(.quaternary))
-                        .shadow(color: .black.opacity(0.16), radius: 8, y: 3)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.glass)
+                .buttonBorderShape(.circle)
                 .accessibilityLabel(viewMode == .list ? "Show localization map" : "Show band list")
                 .padding(.trailing, 16)
                 .padding(.bottom, 12)
@@ -293,7 +291,7 @@ struct ContentView: View {
         HStack(spacing: 8) {
             Text(BuildInfo.stage)
                 .font(.caption2.weight(.bold))
-                .foregroundStyle(.orange)
+                .foregroundStyle(SoteriaDesign.normal)
             Text("v\(BuildInfo.version)")
                 .font(.caption2.monospacedDigit())
                 .foregroundStyle(.secondary)
@@ -329,7 +327,7 @@ struct ContentView: View {
             Image(systemName: "sos")
                 .symbolEffect(.pulse, options: .repeating, isActive: isSendingSOS)
         }
-        .tint(.red)
+        .tint(SoteriaDesign.emergency)
         .disabled(scanner.bands.isEmpty || scanner.state != .poweredOn || isSendingSOS)
         .accessibilityLabel(isSendingSOS ? "Sending SOS" : "Send SOS")
     }
@@ -350,31 +348,47 @@ struct ContentView: View {
     }
 
     private var bandsList: some View {
-        List {
-            ForEach(reachableBands) { band in
-                bandRow(for: band)
-            }
+        ZStack {
+            SoteriaBackdrop()
+            ScrollView {
+                LazyVStack(spacing: 12) {
+                    ForEach(reachableBands) { band in
+                        bandRow(for: band).soteriaBandBubble()
+                    }
 
-            if !unreachableBands.isEmpty {
-                Section {
-                    DisclosureGroup(isExpanded: $showUnreachable) {
-                        ForEach(unreachableBands) { band in
-                            bandRow(for: band)
+                    if !unreachableBands.isEmpty {
+                        Button {
+                            withAnimation(.smooth(duration: 0.22)) {
+                                showUnreachable.toggle()
+                            }
+                        } label: {
+                            HStack {
+                                Image(systemName: "wifi.slash")
+                                Text("Unreachable")
+                                Spacer()
+                                Text("\(unreachableBands.count)")
+                                    .foregroundStyle(.secondary)
+                                Image(systemName: "chevron.down")
+                                    .rotationEffect(.degrees(showUnreachable ? 180 : 0))
+                            }
+                            .foregroundStyle(SoteriaDesign.unavailable)
+                            .padding(.horizontal, 14)
+                            .frame(height: 46)
                         }
-                    } label: {
-                        HStack {
-                            Image(systemName: "wifi.slash")
-                            Text("Unreachable")
-                            Spacer()
-                            Text("\(unreachableBands.count)")
-                                .foregroundStyle(.secondary)
+                        .buttonStyle(.glass)
+
+                        if showUnreachable {
+                            ForEach(unreachableBands) { band in
+                                bandRow(for: band).soteriaBandBubble()
+                            }
                         }
-                        .foregroundStyle(.secondary)
                     }
                 }
+                .padding(.horizontal, SoteriaDesign.pagePadding)
+                .padding(.vertical, 12)
+                .padding(.bottom, hasSOSBand ? 66 : 0)
             }
         }
-        .listStyle(.insetGrouped)
     }
 
     private func bandRow(for band: DiscoveredBand) -> some View {
@@ -395,19 +409,25 @@ struct ContentView: View {
     }
 
     private var statusView: some View {
-        ContentUnavailableView(
-            stateLabel,
-            systemImage: "antenna.radiowaves.left.and.right.slash",
-            description: Text(stateDescription)
-        )
+        ZStack {
+            SoteriaBackdrop()
+            ContentUnavailableView(
+                stateLabel,
+                systemImage: "antenna.radiowaves.left.and.right.slash",
+                description: Text(stateDescription)
+            )
+        }
     }
 
     private var emptyView: some View {
-        ContentUnavailableView(
-            "Searching for bands…",
-            systemImage: "dot.radiowaves.left.and.right",
-            description: Text("Make sure a band is powered on and nearby.")
-        )
+        ZStack {
+            SoteriaBackdrop()
+            ContentUnavailableView(
+                "Searching for bands…",
+                systemImage: "dot.radiowaves.left.and.right",
+                description: Text("Make sure a band is powered on and nearby.")
+            )
+        }
     }
 
     private var stateLabel: String {
@@ -444,11 +464,7 @@ enum SignalScale {
     }
 
     static func color(bars: Int) -> Color {
-        switch bars {
-        case ...3: return .red
-        case ...6: return .orange
-        default:   return .green
-        }
+        bars <= 2 ? SoteriaDesign.unavailable : SoteriaDesign.normal
     }
 }
 
@@ -504,7 +520,7 @@ struct BandRow: View {
                 if band.isReachable && band.hops > 0 {
                     Image(systemName: "point.3.connected.trianglepath.dotted")
                         .font(.title2)
-                        .foregroundStyle(band.isLost ? Color.gray : .blue)
+                        .foregroundStyle(band.isLost ? SoteriaDesign.unavailable : SoteriaDesign.mesh)
                     if band.isLost {
                         BlinkingDots()
                             .font(.caption2.monospacedDigit())
@@ -512,7 +528,7 @@ struct BandRow: View {
                     } else {
                         Text("via \(band.hops)")
                             .font(.caption2.weight(.semibold).monospacedDigit())
-                            .foregroundStyle(.blue)
+                            .foregroundStyle(SoteriaDesign.mesh)
                             .fixedSize()
                     }
                 } else {
@@ -548,14 +564,14 @@ struct BandRow: View {
                     if band.isEmergency {
                         Image(systemName: "sos")
                             .font(.subheadline.weight(.bold))
-                            .foregroundStyle(.red)
+                            .foregroundStyle(SoteriaDesign.emergency)
                             .accessibilityLabel("Emergency mode")
                     } else if band.advState == 2 {
                         // INJECT: the band is being configured by the
                         // Soteria Inject right now — not asleep.
                         Text("SETUP")
                             .font(.subheadline.weight(.bold))
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(SoteriaDesign.normal)
                             .accessibilityLabel("Setup (inject) mode")
                     } else {
                         Text("STBY")
@@ -575,7 +591,7 @@ struct BandRow: View {
                         .font(.title3)
                         .frame(width: 36, height: 36)
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.glass)
                 .buttonBorderShape(.circle)
                 .accessibilityLabel("Find \(band.name)")
             }
@@ -679,7 +695,7 @@ struct BandRow: View {
     private var signalBars: Int { SignalScale.bars(rssi: band.rssi) }
 
     private var signalColor: Color {
-        if !band.isReachable || band.isLost { return .gray }
+        if !band.isReachable || band.isLost { return SoteriaDesign.unavailable }
         return SignalScale.color(bars: signalBars)
     }
 
@@ -744,7 +760,7 @@ struct BandRow: View {
     private var heartInfo: some View {
         HStack(spacing: 3) {
             Image(systemName: "heart.fill")
-                .foregroundStyle(.red.opacity(band.isReachable ? 1.0 : 0.5))
+                .foregroundStyle(SoteriaDesign.emergency.opacity(band.isReachable ? 1.0 : 0.5))
             // Unreachable rows freeze on whatever the band last actually
             // broadcast — no live timer, no "—" decay. The reachable view
             // keeps the existing dynamic behavior (decay after 10 s, beat-age
@@ -765,7 +781,7 @@ struct BandRow: View {
         case bandBpmMalfunction:
             HStack(spacing: 4) {
                 Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(SoteriaDesign.emergency)
                     .accessibilityLabel("Sensor malfunction")
                 beatAgeBadge
             }
@@ -786,7 +802,7 @@ struct BandRow: View {
         switch band.lastReceivedBpm {
         case bandBpmMalfunction:
             Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(.orange)
+                .foregroundStyle(SoteriaDesign.emergency)
                 .accessibilityLabel("Sensor malfunction at last contact")
         case 1...254:
             Text("\(band.lastReceivedBpm) BPM")
@@ -841,12 +857,8 @@ struct BandRow: View {
     }
 
     private func batteryColor(for pct: Int) -> Color {
-        if !band.isReachable || band.isLost { return .gray }
-        switch pct {
-        case ..<20:  return .red
-        case ..<50:  return .orange
-        default:     return .green
-        }
+        if !band.isReachable || band.isLost { return SoteriaDesign.unavailable }
+        return pct < 20 ? SoteriaDesign.emergency : SoteriaDesign.normal
     }
 }
 

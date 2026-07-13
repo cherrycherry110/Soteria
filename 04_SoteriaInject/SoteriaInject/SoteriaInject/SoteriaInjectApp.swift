@@ -12,6 +12,7 @@ struct SoteriaInjectApp: App {
     var body: some Scene {
         WindowGroup {
             ContentView()
+                .tint(SoteriaDesign.normal)
         }
     }
 }

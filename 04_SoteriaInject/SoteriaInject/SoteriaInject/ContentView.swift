@@ -24,8 +24,8 @@ import CoreBluetooth
 // self-identifying.
 enum BuildInfo {
     static let stage   = "ALPHA"
-    static let version = "1.8"
-    static let date    = "2026-07-13 17:38"
+    static let version = "1.9"
+    static let date    = "2026-07-13 20:06"
 }
 
 struct IdentityDraft: Equatable {
@@ -197,7 +197,7 @@ struct ContentView: View {
         HStack(spacing: 8) {
             Text(BuildInfo.stage)
                 .font(.caption2.weight(.bold))
-                .foregroundStyle(.orange)
+                .foregroundStyle(SoteriaDesign.normal)
             Text("v\(BuildInfo.version)")
                 .font(.caption2.monospacedDigit())
                 .foregroundStyle(.secondary)
@@ -228,60 +228,71 @@ struct ContentView: View {
     }
 
     private var bandsList: some View {
-        List {
-            // SOS bands always sit first, independent of identity status.
-            // Expanding one exposes the confirmed RST action while keeping
-            // all identity editing locked.
-            if !sosBands.isEmpty {
-                Section {
-                    ForEach(sosBands) { band in bandRow(for: band) }
-                } header: {
-                    HStack {
-                        Image(systemName: "sos")
-                            .foregroundStyle(.red)
-                        Text("SOS")
-                        Spacer()
-                        Text("\(sosBands.count)").foregroundStyle(.secondary)
+        ZStack {
+            SoteriaBackdrop()
+            ScrollView {
+                LazyVStack(spacing: 12) {
+                    if !sosBands.isEmpty {
+                        sectionHeader("SOS", icon: "sos", count: sosBands.count,
+                                      color: SoteriaDesign.emergency)
+                        ForEach(sosBands) { band in
+                            bandRow(for: band).soteriaBandBubble()
+                        }
                     }
-                }
-            }
 
-            // OPEN — bands that haven't been injected yet. Plain section, no
-            // disclosure, since these are the user's primary work surface.
-            if !openBands.isEmpty {
-                Section {
-                    ForEach(openBands) { band in bandRow(for: band) }
-                } header: {
-                    HStack {
-                        Image(systemName: "tray.fill")
-                        Text("Open")
-                        Spacer()
-                        Text("\(openBands.count)").foregroundStyle(.secondary)
+                    if !openBands.isEmpty {
+                        sectionHeader("Open", icon: "tray.fill", count: openBands.count,
+                                      color: SoteriaDesign.normal)
+                        ForEach(openBands) { band in
+                            bandRow(for: band).soteriaBandBubble()
+                        }
                     }
-                }
-            }
 
-            // INJECTED — bands that already have identity data in NVS. Pushed
-            // into a collapsed disclosure so they don't crowd the open ones.
-            if !injectedBands.isEmpty {
-                Section {
-                    DisclosureGroup(isExpanded: $showInjected) {
-                        ForEach(injectedBands) { band in bandRow(for: band) }
-                    } label: {
-                        HStack {
-                            Image(systemName: "checkmark.circle.fill")
-                                .foregroundStyle(.green)
-                            Text("Injected")
-                            Spacer()
-                            Text("\(injectedBands.count)")
-                                .foregroundStyle(.secondary)
+                    if !injectedBands.isEmpty {
+                        Button {
+                            withAnimation(.smooth(duration: 0.22)) { showInjected.toggle() }
+                        } label: {
+                            HStack {
+                                Image(systemName: "checkmark.circle.fill")
+                                Text("Injected")
+                                Spacer()
+                                Text("\(injectedBands.count)")
+                                    .foregroundStyle(.secondary)
+                                Image(systemName: "chevron.down")
+                                    .rotationEffect(.degrees(showInjected ? 180 : 0))
+                            }
+                            .foregroundStyle(SoteriaDesign.normal)
+                            .padding(.horizontal, 14)
+                            .frame(height: 46)
+                        }
+                        .buttonStyle(.glass)
+
+                        if showInjected {
+                            ForEach(injectedBands) { band in
+                                bandRow(for: band).soteriaBandBubble()
+                            }
                         }
                     }
                 }
+                .padding(.horizontal, SoteriaDesign.pagePadding)
+                .padding(.vertical, 12)
             }
-
         }
-        .listStyle(.insetGrouped)
+    }
+
+    private func sectionHeader(_ title: String, icon: String, count: Int,
+                               color: Color) -> some View {
+        HStack {
+            Label(title, systemImage: icon)
+                .font(.headline)
+                .foregroundStyle(color)
+            Spacer()
+            Text("\(count)")
+                .font(.subheadline.monospacedDigit())
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 6)
+        .padding(.top, 6)
     }
 
     private func bandRow(for band: DiscoveredBand) -> some View {
@@ -334,19 +345,25 @@ struct ContentView: View {
     }
 
     private var statusView: some View {
-        ContentUnavailableView(
-            stateLabel,
-            systemImage: "antenna.radiowaves.left.and.right.slash",
-            description: Text(stateDescription)
-        )
+        ZStack {
+            SoteriaBackdrop()
+            ContentUnavailableView(
+                stateLabel,
+                systemImage: "antenna.radiowaves.left.and.right.slash",
+                description: Text(stateDescription)
+            )
+        }
     }
 
     private var emptyView: some View {
-        ContentUnavailableView(
-            "Searching for bands…",
-            systemImage: "dot.radiowaves.left.and.right",
-            description: Text("Make sure a band is powered on and nearby.")
-        )
+        ZStack {
+            SoteriaBackdrop()
+            ContentUnavailableView(
+                "Searching for bands…",
+                systemImage: "dot.radiowaves.left.and.right",
+                description: Text("Make sure a band is powered on and nearby.")
+            )
+        }
     }
 
     private var stateLabel: String {
@@ -462,7 +479,7 @@ private struct BandRow: View, Equatable {
                         .font(.subheadline)
                         .frame(width: 32, height: 32)
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.glass)
                 .buttonBorderShape(.circle)
                 .accessibilityLabel("Ping \(band.name)")
             }
@@ -480,12 +497,12 @@ private struct BandRow: View, Equatable {
         case .active:
             Image(systemName: "sos")
                 .font(.subheadline.weight(.bold))
-                .foregroundStyle(.red)
+                .foregroundStyle(SoteriaDesign.emergency)
                 .accessibilityLabel("Emergency mode")
         case .inject:
             Text("INJECT")
                 .font(.caption.weight(.bold))
-                .foregroundStyle(.blue)
+                .foregroundStyle(SoteriaDesign.normal)
                 .accessibilityLabel("Inject mode")
         case .standby, .unknown:
             Text("STBY")
@@ -545,7 +562,7 @@ private struct BandRow: View, Equatable {
             if showFormFields, draftTooLong {
                 Text("This name is too long to fit on the band — shorten it to inject.")
                     .font(.caption)
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(SoteriaDesign.emergency)
             }
 
             if let detail = statusDetail {
@@ -579,8 +596,8 @@ private struct BandRow: View, Equatable {
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 4)
             }
-            .buttonStyle(.borderedProminent)
-            .tint(.blue)
+            .buttonStyle(.glassProminent)
+            .tint(SoteriaDesign.normal)
             .disabled(!canWake)
 
         case .inject:
@@ -591,7 +608,7 @@ private struct BandRow: View, Equatable {
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 4)
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.glass)
                     .tint(.secondary)
                     .disabled(isCancelling)
 
@@ -604,7 +621,7 @@ private struct BandRow: View, Equatable {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 4)
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.glassProminent)
                     .tint(injectTint)
                     .disabled(!canInject)
                 }
@@ -622,8 +639,8 @@ private struct BandRow: View, Equatable {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 4)
                     }
-                    .buttonStyle(.bordered)
-                    .tint(.red)
+                    .buttonStyle(.glass)
+                    .tint(SoteriaDesign.emergency)
                     .disabled({
                         if case .sending = injectionStatus { return true }
                         return false
@@ -640,7 +657,7 @@ private struct BandRow: View, Equatable {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
                     Image(systemName: "lock.fill")
-                        .foregroundStyle(.red)
+                        .foregroundStyle(SoteriaDesign.emergency)
                     Text("Injection is locked while the band is in SOS mode.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
@@ -656,8 +673,8 @@ private struct BandRow: View, Equatable {
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 4)
                 }
-                .buttonStyle(.bordered)
-                .tint(.red)
+                .buttonStyle(.glass)
+                .tint(SoteriaDesign.emergency)
                 .disabled({
                     if case .resettingSOS = injectionStatus { return true }
                     return !band.isReachable
@@ -756,9 +773,8 @@ private struct BandRow: View, Equatable {
 
     private var injectTint: Color {
         switch injectionStatus {
-        case .success: return .green
-        case .failed:  return .orange
-        default:       return .accentColor
+        case .failed:  return SoteriaDesign.emergency
+        default:       return SoteriaDesign.normal
         }
     }
 
@@ -789,8 +805,8 @@ private struct BandRow: View, Equatable {
 
     private var statusDetailColor: Color {
         switch injectionStatus {
-        case .failed:  return .orange
-        case .success: return .green
+        case .failed:  return SoteriaDesign.emergency
+        case .success: return SoteriaDesign.normal
         default:       return .secondary
         }
     }
@@ -802,12 +818,8 @@ private struct BandRow: View, Equatable {
     private var signalBars: Int { band.signalBars }
 
     private var signalColor: Color {
-        if !band.isReachable || band.isLost { return .gray }
-        switch signalBars {
-        case ...3: return .red
-        case ...6: return .orange
-        default:   return .green
-        }
+        if !band.isReachable || band.isLost { return SoteriaDesign.unavailable }
+        return signalBars <= 2 ? SoteriaDesign.unavailable : SoteriaDesign.normal
     }
 
     private var serialNumber: String {
@@ -861,12 +873,8 @@ private struct BandRow: View, Equatable {
     }
 
     private func batteryColor(for pct: Int) -> Color {
-        if !band.isReachable || band.isLost { return .gray }
-        switch pct {
-        case ..<20:  return .red
-        case ..<50:  return .orange
-        default:     return .green
-        }
+        if !band.isReachable || band.isLost { return SoteriaDesign.unavailable }
+        return pct < 20 ? SoteriaDesign.emergency : SoteriaDesign.normal
     }
 
     static func formatDuration(_ seconds: Int) -> String {

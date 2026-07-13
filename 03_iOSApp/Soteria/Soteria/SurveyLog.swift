@@ -7,9 +7,9 @@
 //  replayed OFFLINE against the solver — sampling policy and movement
 //  thresholds get tuned from recorded evidence instead of guesses.
 //
-//  Record types (every line carries "t" = seconds since survey start, which
-//  matches the elapsed-time capsule shown in the survey status bar — film
-//  the screen and the video aligns with the log by that clock):
+//  Record types (every line carries "t" = seconds since survey start). The
+//  former on-map timer was removed in v4.8; this timestamp remains the
+//  authoritative replay/video alignment clock:
 //    meta   — app version, pose mode, absolute ISO-8601 start time
 //    pose   — phone x/y (m), heading (rad), tracking quality (10 Hz)
 //    rssi   — EVERY direct hop-0 packet: band, dBm, phone x/y, and what the

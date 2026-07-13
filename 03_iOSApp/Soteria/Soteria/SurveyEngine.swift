@@ -86,11 +86,6 @@ final class SurveyEngine: NSObject, ObservableObject {
     @Published private(set) var northAngle: CGFloat?
     // Best GPS fix for the survey ORIGIN (map 0,0) — export/report only.
     @Published private(set) var originGPS: CLLocation?
-    // When the running survey started — drives the status-bar elapsed clock,
-    // which equals the raw log's "t" column (film the screen → the video
-    // stitches to the log by that timer).
-    @Published private(set) var startedAt: Date?
-
     /// Raw survey recorder (JSONL): every packet, pose, and solver verdict.
     /// Always on while a survey runs; exported as "Collected map data" from
     /// the main share button. Exists so a real walk can be replayed offline against the
@@ -119,6 +114,10 @@ final class SurveyEngine: NSObject, ObservableObject {
     private var poseValid = false
     private var lastPedometerDistance: Double = 0
     private var compassRadians: CGFloat?      // CW from north, for PDR stepping
+    // North is a fixed calibration of the AR world, not a live compass needle.
+    // Core Location headings are noisy around steel/rebar, so blend that
+    // calibration on the unit circle instead of assigning every sample.
+    private var filteredNorthAngle: CGFloat?
 
     // Short pose history so each RSSI packet can be paired with the phone
     // position at its ARRIVAL time instead of the freshest 10 Hz poll — at
@@ -211,7 +210,6 @@ final class SurveyEngine: NSObject, ObservableObject {
         resetData()
         self.scanner = scanner
         phase = .running
-        startedAt = Date()
         debugLog.begin(mode: ARWorldTrackingConfiguration.isSupported ? "ar" : "pedometer")
 
         // Hop-0 raw RSSI straight from the advert stream. Relayed packets are
@@ -283,7 +281,6 @@ final class SurveyEngine: NSObject, ObservableObject {
         originGPS = nil
         peakOnTrail = [:]
         relocating = []
-        startedAt = nil
         samples = [:]; lastSamplePos = [:]; lastSampleAt = [:]
         lastSampleWeight = [:]; mismatchStreak = [:]
         firstSampleAt = [:]; signalShifted = []; signalShiftedAt = [:]
@@ -292,6 +289,7 @@ final class SurveyEngine: NSObject, ObservableObject {
         poseValid = false
         lastPedometerDistance = 0
         compassRadians = nil
+        filteredNorthAngle = nil
         poseHistory = []
         phoneAltitude = 0
         phonePitch = 0
@@ -500,10 +498,22 @@ final class SurveyEngine: NSObject, ObservableObject {
         let manager = CLLocationManager()
         manager.delegate = self
         manager.desiredAccuracy = kCLLocationAccuracyBest
+        manager.headingFilter = kCLHeadingFilterNone
+        // The map's phone glyph represents the direction of the top edge of a
+        // portrait-held iPhone, which is also Core Location's compass frame.
+        manager.headingOrientation = .portrait
         manager.requestWhenInUseAuthorization()
         manager.startUpdatingLocation()
-        manager.startUpdatingHeading()
+        if CLLocationManager.headingAvailable() {
+            manager.startUpdatingHeading()
+        }
         locationManager = manager
+    }
+
+    private func blendAngle(from current: CGFloat, to target: CGFloat,
+                            amount: CGFloat) -> CGFloat {
+        let delta = atan2(sin(target - current), cos(target - current))
+        return atan2(sin(current + delta * amount), cos(current + delta * amount))
     }
 
     // MARK: Sample intake
@@ -915,14 +925,39 @@ extension SurveyEngine: CLLocationManagerDelegate {
                                                   : newHeading.magneticHeading
         guard newHeading.headingAccuracy >= 0, newHeading.headingAccuracy < 35 else { return }
         Task { @MainActor [weak self] in
-            guard let self, self.mode == .ar, let phi = self.phoneHeading else { return }
+            guard let self, self.phase == .running else { return }
+            let compass = CGFloat(degrees * .pi / 180)
+
+            // Core Location is the authoritative internal compass. In the
+            // pedometer fallback it directly provides walking/phone heading.
+            // AR mode keeps ARKit's low-latency relative heading for the live
+            // pointer and uses the compass only to anchor that frame to north.
+            self.compassRadians = compass
+            if self.mode == .pedometer {
+                self.phoneHeading = (self.northAngle ?? .pi / 2) - compass
+                return
+            }
+            guard let phi = self.phoneHeading else { return }
             // The compass says the camera's forward direction lies `degrees`
             // clockwise from north; the same direction is `phi` in map math
             // angles. North on the map is therefore forward rotated BACK by
             // that amount — i.e. phi plus the heading (math angles run CCW).
             // Display-only (north arrow, report); a sign error here can't
             // corrupt geometry, only mirror the arrow.
-            self.northAngle = phi + degrees * .pi / 180
+            let measuredNorth = phi + compass
+            if let filtered = self.filteredNorthAngle {
+                // Accuracy-adaptive circular low-pass: clean samples settle
+                // quickly, marginal samples cannot whip the whole map around.
+                let quality = max(0, min(1, (35 - CGFloat(newHeading.headingAccuracy)) / 35))
+                self.filteredNorthAngle = self.blendAngle(
+                    from: filtered,
+                    to: measuredNorth,
+                    amount: 0.04 + 0.14 * quality
+                )
+            } else {
+                self.filteredNorthAngle = measuredNorth
+            }
+            self.northAngle = self.filteredNorthAngle
         }
     }
 }
