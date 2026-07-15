@@ -14,6 +14,9 @@
 **/__pycache__/
 *.pyc
 
+# --- VSCode Local History extension (e.g. 05_PCB/**/.history/) ---
+**/.history/
+
 # --- Xcode (anchored to the app trees so a future source dir named
 # --- "build"/"Backups" elsewhere can't be silently swallowed) ---
 **/xcuserdata/
@@ -29,5 +32,6 @@
 # --- OS / Dropbox noise ---
 .DS_Store
 desktop.ini
+Icon?
 .dropbox
 .dropbox.cache/

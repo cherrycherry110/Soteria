@@ -18,7 +18,7 @@ nonisolated struct BandActivityAttributes: ActivityAttributes {
         var reachable: Int        // bands currently inside the unreachable threshold
         var sos: Int              // of those, how many are in SOS/ACTIVE
         var closestID: String?    // mesh id of the strongest DIRECTLY-heard band
-        var closestName: String?  // wearer's first name when identity is known
+        var closestName: String?  // wearer's compact name ("A. Kaiser") when known
         var closestBars: Int      // SignalScale bars (0–10) for that band
     }
 }

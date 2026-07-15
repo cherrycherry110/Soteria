@@ -13,8 +13,8 @@ import CoreBluetooth
 // self-identifying.
 enum BuildInfo {
     static let stage   = "ALPHA"
-    static let version = "4.9"
-    static let date    = "2026-07-13 20:22"
+    static let version = "5.2.1"
+    static let date    = "2026-07-16 00:01"
 }
 
 enum BandSortOption: String, CaseIterable, Identifiable {
@@ -42,13 +42,19 @@ struct ContentView: View {
     // Collapsed by default: unreachable rows are frozen history and must not
     // push live SOS rows off the operator's screen.
     @State private var showUnreachable = false
-    @State private var showSOSConfirmation = false
-    @State private var showRefreshConfirmation = false
     // List ↔ map are two views of the SOS fleet, toggled at bottom-right.
     private enum ViewMode { case list, map }
     @State private var viewMode: ViewMode = .list
     @State private var expandedBands: Set<String> = []
     @State private var sortOption: BandSortOption = .pulse
+    // SOS confirmation bubble (anchored popover off the toolbar button). It
+    // stays presented through the send: confirm phase → red "Sending…" phase
+    // → auto-dismiss when the wake queue drains.
+    @State private var showSOSConfirm = false
+    // Mirrors the map's inflated "Not Localized" glass panel: while it is
+    // open it covers the bottom-right corner, so the floating list/map
+    // switch (which is drawn ABOVE SurveyMapView in this ZStack) must hide.
+    @State private var mapNotLocalizedOpen = false
     // Session export: true from the tap until the share sheet is on screen
     // (drives the toolbar spinner + the status bar above the footer).
     @State private var isExporting = false
@@ -130,12 +136,10 @@ struct ContentView: View {
                     ToolbarItemGroup(placement: .topBarTrailing) {
                         // The "sending" label sits in its own toolbar slot to
                         // the left of the SOS button while a wake is in flight.
-                        // Putting it outside the button (instead of inside the
-                        // label) makes the SOS icon's pulse animation read as
-                        // the button's own state, while the text is more
-                        // clearly a status report about what's currently
-                        // happening.
-                        if isSendingSOS {
+                        // While the SOS bubble itself is up it already shows
+                        // the red "Sending…" phase, so the label only appears
+                        // if the operator dismissed the bubble early.
+                        if isSendingSOS && !showSOSConfirm {
                             // The toolbar item's glass platter clips tight to
                             // the Text by default; the leading padding gives
                             // the word room to breathe instead of butting
@@ -149,38 +153,30 @@ struct ContentView: View {
                         if viewMode == .list {
                             sortMenu   // sorting only applies to the list
                         }
-                        Button {
-                            showRefreshConfirmation = true
+                        // Morphs open from the toolbar bubble like the share and
+                        // SOS controls; the confirm lives inside it. Clearing
+                        // UI-side state keyed on band IDs alongside the refresh
+                        // keeps a re-discovered band from re-expanding or acting
+                        // as if the user had already interacted with it.
+                        Menu {
+                            Section("Clear all bands and restart the scan?") {
+                                Button(role: .destructive) {
+                                    expandedBands.removeAll()
+                                    viewMode = .list
+                                    survey.clear()
+                                    scanner.refresh()
+                                } label: {
+                                    Label("Refresh list", systemImage: "arrow.clockwise")
+                                }
+                            }
                         } label: {
                             Image(systemName: "arrow.clockwise")
                                 .foregroundStyle(.primary)
                         }
+                        .menuOrder(.fixed)
                         .tint(.primary)
                         .accessibilityLabel("Refresh list")
                     }
-                }
-                .alert("Send SOS signal?", isPresented: $showSOSConfirmation) {
-                    Button("Cancel", role: .cancel) {}
-                    Button("Send", role: .destructive) {
-                        scanner.wakeAll()
-                    }
-                } message: {
-                    Text("This wakes every visible band into emergency mode.")
-                }
-                .alert("Refresh band list?", isPresented: $showRefreshConfirmation) {
-                    Button("Cancel", role: .cancel) {}
-                    Button("Refresh", role: .destructive) {
-                        // Clear UI-side state that's keyed on band IDs at the
-                        // same time — otherwise a re-discovered band could
-                        // re-expand or behave as if the user had previously
-                        // interacted with it.
-                        expandedBands.removeAll()
-                        viewMode = .list
-                        survey.clear()
-                        scanner.refresh()
-                    }
-                } message: {
-                    Text("This clears every discovered band and restarts the scan.")
                 }
                 .sheet(item: $exportedReport,
                        onDismiss: { withAnimation { isExporting = false } }) { report in
@@ -206,9 +202,16 @@ struct ContentView: View {
                     // origin. Freeze before leaving the foreground so samples
                     // from two incompatible coordinate frames are never mixed.
                     // `.inactive` also covers permission/system overlays; the
-                    // coordinate frame is still alive there. Only a genuine
-                    // background transition invalidates survey continuity.
-                    if phase == .background { survey.end() }
+                    // coordinate frame is still alive there. Coming BACK to
+                    // the foreground on the map resumes the frozen survey —
+                    // start() keeps the evidence and re-anchors the new AR
+                    // frame to it via the compass.
+                    if phase == .background {
+                        survey.end()
+                    } else if phase == .active, viewMode == .map, hasSOSBand,
+                              survey.phase == .ended {
+                        survey.start(scanner: scanner)
+                    }
                 }
         }
     }
@@ -219,7 +222,7 @@ struct ContentView: View {
     private var contentWithViewSwitch: some View {
         ZStack(alignment: .bottomTrailing) {
             content
-            if hasSOSBand {
+            if hasSOSBand && !mapNotLocalizedOpen {
                 Button {
                     if viewMode == .list {
                         if survey.phase != .running { survey.start(scanner: scanner) }
@@ -331,8 +334,11 @@ struct ContentView: View {
     }
 
     private var sosButton: some View {
+        // An anchored popover, not a Menu: a Menu dismisses the instant an
+        // item is tapped, but this bubble must stay up through the send to
+        // show the red "Sending…" phase, then retire itself.
         Button {
-            showSOSConfirmation = true
+            showSOSConfirm = true
         } label: {
             Image(systemName: "sos")
                 .symbolEffect(.pulse, options: .repeating, isActive: isSendingSOS)
@@ -340,6 +346,62 @@ struct ContentView: View {
         .tint(SoteriaDesign.emergency)
         .disabled(scanner.bands.isEmpty || scanner.state != .poweredOn || isSendingSOS)
         .accessibilityLabel(isSendingSOS ? "Sending SOS" : "Send SOS")
+        // arrowEdge names the edge of the POPOVER the arrow sits on: the
+        // button lives in the top toolbar, so the arrow goes on the popover's
+        // top edge and the bubble grows downward.
+        .popover(isPresented: $showSOSConfirm,
+                 attachmentAnchor: .rect(.bounds),
+                 arrowEdge: .top) {
+            sosConfirmBubble
+                .presentationCompactAdaptation(.popover)
+        }
+    }
+
+    /// Two phases inside one bubble: a lone destructive "Send SOS" text (no
+    /// icon), then — once the wake commands are in flight — the whole bubble
+    /// turns red and reads "Sending…" until the GATT queue drains, at which
+    /// point it dismisses itself.
+    ///
+    /// The popover chrome itself is made CLEAR and the bubble is drawn as a
+    /// Liquid Glass capsule (`glassEffect`) — the default popover material
+    /// read as a flat slab next to the glass toolbar. Fixed width so the
+    /// confirm and Sending phases don't resize the bubble mid-send.
+    private var sosConfirmBubble: some View {
+        Group {
+            if isSendingSOS {
+                Text("Sending…")
+                    .font(.headline)
+                    .foregroundStyle(.white)
+            } else {
+                Button(role: .destructive) {
+                    scanner.wakeAll()
+                    // busyCount updates synchronously in wakeAll; if nothing
+                    // could be commanded (e.g. every band is mesh-only, no
+                    // direct peripheral), there is no sending phase to show.
+                    if !isSendingSOS { showSOSConfirm = false }
+                } label: {
+                    Text("Send SOS")
+                        .font(.headline)
+                        .foregroundStyle(SoteriaDesign.emergency)
+                        .frame(maxWidth: .infinity)
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .frame(width: 250)
+        .padding(.vertical, 16)
+        .glassEffect(
+            isSendingSOS ? .regular.tint(SoteriaDesign.emergency)
+                         : .regular.interactive(),
+            in: Capsule()
+        )
+        .padding(12)
+        .presentationBackground(.clear)
+        .onChange(of: isSendingSOS) { _, sending in
+            // Wake queue drained → the SOS burst is done; retire the bubble.
+            if !sending { showSOSConfirm = false }
+        }
     }
 
     @ViewBuilder
@@ -349,7 +411,8 @@ struct ContentView: View {
         } else if viewMode == .map && hasSOSBand {
             // There is now one map only: the metric survey/localization map.
             // It starts automatically when the floating switch opens it.
-            SurveyMapView(scanner: scanner, survey: survey)
+            SurveyMapView(scanner: scanner, survey: survey,
+                          showNotLocalized: $mapNotLocalizedOpen)
         } else if scanner.bands.isEmpty {
             emptyView
         } else {
@@ -640,6 +703,11 @@ struct BandRow: View {
                 Text(Self.identityDetail(for: identity))
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                if let ssn = identity.ssn {
+                    Label("SSN \(ssn)", systemImage: "person.text.rectangle")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
                 if !band.canConnect {
                     Label("Reached via \(band.hops) relay\(band.hops == 1 ? "" : "s") — identity received over the mesh. Move into direct range to ping.",
                           systemImage: "point.3.connected.trianglepath.dotted")

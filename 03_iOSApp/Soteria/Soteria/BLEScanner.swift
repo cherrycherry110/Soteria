@@ -8,16 +8,18 @@ import Combine
 import CoreBluetooth
 import UIKit
 
-struct PersonIdentity: Equatable {
+struct PersonIdentity: Equatable, Codable {
     let name: String
     let age: Int            // snapshot taken at injection time; if `birthday`
                             // is present the UI recomputes a fresher age from it
     let gender: String
     let birthday: Date?     // optional 4th wire field (YYYY-MM-DD), nil for
                             // identities written by pre-birthday Soteria Inject builds
+    let ssn: String?        // optional 5th wire field (social-security number),
+                            // nil when the band was injected without one
 }
 
-struct DiscoveredBand: Identifiable {
+struct DiscoveredBand: Identifiable, Codable {
     // `id` is the MESH ORIGINATOR ID — the 3-byte band id carried INSIDE the
     // advert payload (== the "SOTE-AABBCC" name suffix), NOT the CoreBluetooth
     // peripheral UUID. This is what lets a band reached only through a relay
@@ -192,6 +194,8 @@ final class BLEScanner: NSObject, ObservableObject {
     // tens of times/second, and republishing (sort + SwiftUI diff) on each one
     // saturates the main thread. We batch them to ~5 fps instead.
     private var publishScheduled = false
+    // 1 Hz reachability ticks between periodic session saves (~15 s cadence).
+    private var ticksSinceSave = 0
 
     // Identity reads come back keyed by the peripheral; map peripheral -> mesh id
     // so the result lands on the right band record.
@@ -208,6 +212,10 @@ final class BLEScanner: NSObject, ObservableObject {
 
     override init() {
         super.init()
+        // A previous run's session (bands, identities, mesh material) comes
+        // back from disk before any radio work — reopening the app continues
+        // the search where it stopped. Only the toolbar Refresh starts over.
+        restoreSession()
         // The restore identifier (plus the bluetooth-central background mode)
         // lets iOS relaunch the app and hand the scan back after a background
         // termination — the "keep scanning even when locked" guarantee.
@@ -222,7 +230,10 @@ final class BLEScanner: NSObject, ObservableObject {
             object: nil, queue: .main
         ) { [weak self] _ in
             guard let self else { return }
-            Task { @MainActor in self.inBackground = true }
+            Task { @MainActor in
+                self.inBackground = true
+                self.saveSession()
+            }
         }
         NotificationCenter.default.addObserver(
             forName: UIApplication.willEnterForegroundNotification,
@@ -230,6 +241,22 @@ final class BLEScanner: NSObject, ObservableObject {
         ) { [weak self] _ in
             guard let self else { return }
             Task { @MainActor in self.inBackground = false }
+        }
+        // Force-quit (swipe-up in the app switcher): persist the session and
+        // take the lock-screen Live Activity down WITH the app. This runs
+        // synchronously — a Task hop would never execute in a dying process.
+        // (If iOS kills us from suspension no callback fires at all; the
+        // session was already saved on backgrounding, and the next launch's
+        // orphan sweep retires the stale banner.)
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.willTerminateNotification,
+            object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.saveSession()
+                self.liveActivity.terminate()
+            }
         }
     }
 
@@ -298,6 +325,9 @@ final class BLEScanner: NSObject, ObservableObject {
         meshEdges = []
         bands = []
         sessionStart = Date()
+        // Refresh is the app's ONE "start over" gesture — it also erases the
+        // persisted session, so a relaunch after it starts genuinely fresh.
+        SessionStore.remove(Self.sessionFile)
 
         if central.isScanning { central.stopScan() }
         startScanning()
@@ -521,6 +551,14 @@ final class BLEScanner: NSObject, ObservableObject {
         // In the background this loop only runs when a BLE event wakes the
         // app — which is exactly when the lock screen has something new.
         liveActivity.sync(bands: bands, isScanning: isScanning)
+        // Periodic session autosave: backgrounding/terminate also save, but a
+        // crash (or a kill iOS delivers no callback for) must lose at most a
+        // few seconds of session state.
+        ticksSinceSave += 1
+        if ticksSinceSave >= 15 {
+            ticksSinceSave = 0
+            saveSession()
+        }
     }
 
     fileprivate func enqueue(_ op: PendingOp) {
@@ -597,6 +635,69 @@ final class BLEScanner: NSObject, ObservableObject {
         if case .writeCmd(let c)? = inflight?.kind, c == Self.cmdWake { count += 1 }
         busyCount = count
     }
+
+    // MARK: - Session persistence
+
+    // The band list, cached identities, and the mesh-map raw material survive
+    // an app restart (saved on backgrounding + terminate + every ~15 s from
+    // the reachability loop; tiny file). CBPeripherals cannot be persisted —
+    // restored bands come back with canConnect=false and re-earn their direct
+    // peripheral from the first live hop-0 advert.
+    private static let sessionFile = "bands.json"
+
+    private struct ScannerSnapshot: Codable {
+        struct LinkSample: Codable {
+            var rssi: Int
+            var at: Date
+        }
+        var sessionStart: Date
+        var bands: [DiscoveredBand]
+        var neighborReports: [String: [String: LinkSample]]
+        var phoneDirectRssi: [String: LinkSample]
+    }
+
+    private func saveSession() {
+        guard !bandsByMesh.isEmpty else {
+            SessionStore.remove(Self.sessionFile)
+            return
+        }
+        let snapshot = ScannerSnapshot(
+            sessionStart: sessionStart,
+            bands: Array(bandsByMesh.values),
+            neighborReports: neighborReports.mapValues {
+                $0.mapValues { ScannerSnapshot.LinkSample(rssi: $0.rssi, at: $0.at) }
+            },
+            phoneDirectRssi: phoneDirectRssi.mapValues {
+                ScannerSnapshot.LinkSample(rssi: $0.rssi, at: $0.at)
+            }
+        )
+        SessionStore.save(snapshot, to: Self.sessionFile)
+    }
+
+    private func restoreSession() {
+        guard let snapshot = SessionStore.load(ScannerSnapshot.self,
+                                               from: Self.sessionFile) else { return }
+        sessionStart = snapshot.sessionStart
+        let now = Date()
+        for var band in snapshot.bands {
+            // No peripheral survives a relaunch, and the saved reachability
+            // flags describe the moment of the save — recompute them for NOW
+            // so a band saved "live" hours ago doesn't flash green at launch.
+            band.canConnect = false
+            let elapsed = now.timeIntervalSince(band.lastSeen)
+            band.isReachable = elapsed < Self.unreachableAfter
+            band.isLost = band.isReachable && elapsed >= (band.advState != 0
+                ? Self.lostAfterActive : Self.lostAfterStandby)
+            bandsByMesh[band.id] = band
+        }
+        neighborReports = snapshot.neighborReports.mapValues {
+            $0.mapValues { ($0.rssi, $0.at) }
+        }
+        phoneDirectRssi = snapshot.phoneDirectRssi.mapValues { ($0.rssi, $0.at) }
+        republishBands()
+        rebuildMeshEdges()
+    }
+
 }
 
 // MARK: - CBCentralManagerDelegate
@@ -607,8 +708,9 @@ extension BLEScanner: CBCentralManagerDelegate {
         // State restoration: iOS relaunched us in the background to deliver
         // BLE events after terminating the app. Nothing to rebuild by hand —
         // didUpdateState fires next and startScanning() re-arms the scan; the
-        // session itself (bands/stats) starts fresh, which is honest after a
-        // kill. The method must exist for restoration to be enabled at all.
+        // session itself (bands/identities/mesh material) already came back
+        // from SessionStore in init. The method must exist for restoration to
+        // be enabled at all.
     }
 
     nonisolated func centralManagerDidUpdateState(_ central: CBCentralManager) {
@@ -1002,11 +1104,20 @@ extension BLEScanner: CBPeripheralDelegate {
             return fmt.date(from: String(parts[3]))
         }()
 
+        // Optional 5th field. Inject omits it entirely when blank, so an empty
+        // substring (or no field at all) both read as "no SSN".
+        let ssn: String? = {
+            guard parts.count >= 5 else { return nil }
+            let raw = String(parts[4]).trimmingCharacters(in: .whitespaces)
+            return raw.isEmpty ? nil : raw
+        }()
+
         return PersonIdentity(
             name: String(parts[0]),
             age: age,
             gender: String(parts[2]),
-            birthday: birthday
+            birthday: birthday,
+            ssn: ssn
         )
     }
 }

@@ -12,8 +12,6 @@
 import SwiftUI
 
 private enum SurveyMapStyle {
-    static let ringSpacing: CGFloat = 70
-    static let ringOpacity: CGFloat = 0.10
     static let nodeRadius: CGFloat = 18       // smaller than the retired 26 pt mesh nodes
     static let nodeBorder: CGFloat = 2.5
     static let glowOpacity: CGFloat = 0.30
@@ -75,6 +73,10 @@ private final class SurveyMapMotion {
 struct SurveyMapView: View {
     @ObservedObject var scanner: BLEScanner
     @ObservedObject var survey: SurveyEngine
+    /// Owned by ContentView: while the inflated Not Localized panel is open
+    /// it covers the bottom-right corner, and the floating list/map switch
+    /// (drawn ABOVE this view in ContentView's ZStack) must hide with it.
+    @Binding var showNotLocalized: Bool
 
     @State private var viewport = SurveyViewport()
     @State private var motion = SurveyMapMotion()
@@ -85,8 +87,8 @@ struct SurveyMapView: View {
     @State private var pinchActive = false
     @State private var selectedID: String?
     @State private var cardExpanded = true
-    @State private var showNotLocalized = false
     @State private var notLocalizedExpanded: Set<String> = []
+    @Namespace private var notLocalizedMorph
     private enum OrientationMode: Equatable { case northUp, headingUp }
     @State private var orientationMode: OrientationMode = .northUp
 
@@ -114,16 +116,19 @@ struct SurveyMapView: View {
             .background { SoteriaBackdrop() }
             .overlay(alignment: .top) { statusBar }
             .overlay(alignment: .topTrailing) { sideControls }
-            .overlay(alignment: .bottomLeading) { notLocalizedButton }
             .overlay(alignment: .bottom) { selectionCard }
+            .overlay { notLocalizedLayer }
             .onAppear {
-                if survey.phase == .idle { survey.start(scanner: scanner) }
+                // Starts a fresh survey on first entry — or RESUMES a frozen
+                // one (restored from disk after a relaunch, or ended by a
+                // background trip): start() keeps existing evidence and
+                // re-anchors the new pose frame to it.
+                if survey.phase != .running { survey.start(scanner: scanner) }
             }
-            .sheet(isPresented: $showNotLocalized) {
-                notLocalizedSheet
-                    .presentationDetents([.fraction(0.4), .large])
-                    .presentationDragIndicator(.visible)
-                    .presentationContentInteraction(.scrolls)
+            .onDisappear {
+                // The map can exit underneath the panel (last SOS band lost or
+                // reset) — the floating list/map switch must come back.
+                showNotLocalized = false
             }
     }
 
@@ -180,14 +185,23 @@ struct SurveyMapView: View {
         // not around a distant victim/bounds midpoint. The scale still fits
         // all current evidence where practical.
         let targetCenter = orientationMode == .headingUp ? motion.phonePosition : boundsCenter
-        let w = max(abs(maxX - targetCenter.x), abs(minX - targetCenter.x)) * 2 + pad * 2
-        let h = max(abs(maxY - targetCenter.y), abs(minY - targetCenter.y)) * 2 + pad * 2
-        let cosR = abs(cos(motion.mapRotation))
-        let sinR = abs(sin(motion.mapRotation))
-        let rotatedWidth = w * cosR + h * sinR
-        let rotatedHeight = w * sinR + h * cosR
-        let targetScale = min(150, max(3, min(size.width / rotatedWidth,
-                                              (size.height - 150) / rotatedHeight)))
+        // Fit the bounding CIRCLE around the center, not the rotation-swept
+        // bounding box: the box's abs(cos)+abs(sin) sweep re-zoomed the map
+        // four times per full turn while the operator rotated in heading-up
+        // mode — the grid pumped between spacings and looked like it was
+        // flying. A circle is rotation-invariant, so rotating the phone never
+        // changes zoom; only fresh evidence does (and a pinch locks the
+        // viewport outright). Slightly conservative for eccentric layouts,
+        // but under heading-up any orientation can occur anyway, so the
+        // circle is exactly what keeps every victim on-screen at all times.
+        let radius = max(
+            hypot(maxX - targetCenter.x, maxY - targetCenter.y),
+            hypot(maxX - targetCenter.x, minY - targetCenter.y),
+            hypot(minX - targetCenter.x, maxY - targetCenter.y),
+            hypot(minX - targetCenter.x, minY - targetCenter.y)
+        ) + pad
+        let targetScale = min(150, max(3, min(size.width,
+                                              size.height - 150) / (radius * 2)))
         guard viewport.hasFit else {
             viewport.fitCenter = targetCenter
             viewport.fitScale = targetScale
@@ -211,7 +225,10 @@ struct SurveyMapView: View {
             guard let north = survey.northAngle else { return 0 }
             return .pi / 2 - north
         case .headingUp:
-            guard let heading = survey.phoneHeading else { return 0 }
+            // Prefer the gyro-fused compass heading (smooth, Maps-style);
+            // fall back to the raw AR heading only until the compass reports.
+            guard let heading = survey.phoneHeadingCompass ?? survey.phoneHeading
+            else { return 0 }
             return .pi / 2 - heading
         }
     }
@@ -223,11 +240,10 @@ struct SurveyMapView: View {
                     let now = timeline.date
                     let dt = motion.step(at: now,
                                          targetPosition: survey.phonePosition,
-                                         targetHeading: survey.phoneHeading,
+                                         targetHeading: survey.phoneHeadingCompass ?? survey.phoneHeading,
                                          targetRotation: targetMapRotation)
                     updateFit(size: size, frameInterval: dt)
                     drawGrid(context: context, size: size)
-                    drawRangeRings(context: context, size: size)
                     drawEstimates(context: context, now: now)
                     drawPhone(context: context)
                     drawScaleBar(context: context, size: size)
@@ -332,23 +348,6 @@ struct SurveyMapView: View {
             context.stroke(path, with: .color(color),
                            lineWidth: max(0.35, 0.5 * visualScale))
             y += spacing
-        }
-    }
-
-    /// Decorative range rings from the retired topology map, now centered on
-    /// the survey phone position. They provide depth without drawing a trail.
-    private func drawRangeRings(context: GraphicsContext, size: CGSize) {
-        let phone = screenPoint(motion.phonePosition)
-        let spacing = SurveyMapStyle.ringSpacing * visualScale
-        var radius = spacing
-        let reach = hypot(size.width, size.height)
-        while radius < reach {
-            let rect = CGRect(x: phone.x - radius, y: phone.y - radius,
-                              width: radius * 2, height: radius * 2)
-            context.stroke(Path(ellipseIn: rect),
-                           with: .color(SoteriaDesign.normal.opacity(SurveyMapStyle.ringOpacity)),
-                           lineWidth: max(0.5, visualScale))
-            radius += spacing
         }
     }
 
@@ -568,30 +567,95 @@ struct SurveyMapView: View {
         return .pi / 2 - (north + motion.mapRotation)
     }
 
-    @ViewBuilder
-    private var notLocalizedButton: some View {
-        if !notLocalizedBands.isEmpty {
-            Button { showNotLocalized = true } label: {
-                HStack(spacing: 7) {
-                    Image(systemName: "location.slash.fill")
-                    Text("Not Localized")
-                        .fontWeight(.semibold)
-                    Text("\(notLocalizedBands.count)")
-                        .foregroundStyle(.secondary)
+    /// The Not Localized button and its inflated list are ONE glass bubble in
+    /// two sizes: a `GlassEffectContainer` with a shared `glassEffectID`
+    /// morphs the capsule button into a panel filling ~2/3 of the map and
+    /// back — no popover, no sheet. Both states keep the same 12 pt bottom
+    /// edge; the inflated panel spans the full width, covering the spot where
+    /// ContentView's floating list/map switch sits (which hides itself via
+    /// the shared `showNotLocalized` binding while the panel is open).
+    private var notLocalizedLayer: some View {
+        // GeometryReader spans the whole map so the panel can size itself;
+        // its transparent area doesn't intercept touches — map gestures keep
+        // working while only the collapsed button is showing.
+        GeometryReader { geo in
+            ZStack(alignment: .bottomLeading) {
+                if showNotLocalized {
+                    // Faint scrim: signals modality, and tapping the map
+                    // outside the panel closes it (the popover it replaces
+                    // dismissed on outside taps too).
+                    Color.black.opacity(0.12)
+                        .ignoresSafeArea()
+                        .onTapGesture { setNotLocalized(false) }
+                        .transition(.opacity)
                 }
-                .font(.caption)
-                .padding(.horizontal, 14)
-                .frame(height: 42)
+                GlassEffectContainer {
+                    if showNotLocalized {
+                        notLocalizedPanel
+                            .frame(width: geo.size.width - 24,
+                                   height: geo.size.height * 2 / 3)
+                            .clipShape(RoundedRectangle(cornerRadius: 28,
+                                                        style: .continuous))
+                            .glassEffect(.regular,
+                                         in: RoundedRectangle(cornerRadius: 28,
+                                                              style: .continuous))
+                            .glassEffectID("notLocalized", in: notLocalizedMorph)
+                    } else if !notLocalizedBands.isEmpty {
+                        Button { setNotLocalized(true) } label: {
+                            HStack(spacing: 7) {
+                                Image(systemName: "location.slash.fill")
+                                Text("Not Localized")
+                                    .fontWeight(.semibold)
+                                Text("\(notLocalizedBands.count)")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .font(.caption)
+                            .padding(.horizontal, 14)
+                            .frame(height: 42)
+                            .contentShape(Capsule())
+                        }
+                        // .plain, not .glass: the glass surface must be OUR
+                        // glassEffect so the morph has a shape to animate.
+                        .buttonStyle(.plain)
+                        .glassEffect(.regular.interactive(), in: Capsule())
+                        .glassEffectID("notLocalized", in: notLocalizedMorph)
+                    }
+                }
+                .padding(.leading, 12)
+                .padding(.bottom, 12)
             }
-            .buttonStyle(.glass)
-            .tint(.primary)
-            .padding(.leading, 12)
-            .padding(.bottom, 12)
+            .frame(width: geo.size.width, height: geo.size.height,
+                   alignment: .bottomLeading)
+            .onChange(of: notLocalizedBands.isEmpty) { _, empty in
+                // Everyone localized (or dropped out of SOS) while the panel
+                // was open — deflate back instead of hovering empty.
+                if empty { setNotLocalized(false) }
+            }
         }
     }
 
-    private var notLocalizedSheet: some View {
-        NavigationStack {
+    private var notLocalizedPanel: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 7) {
+                Image(systemName: "location.slash.fill")
+                Text("Not Localized")
+                    .fontWeight(.semibold)
+                Text("\(notLocalizedBands.count)")
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button { setNotLocalized(false) } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.title3)
+                        .symbolRenderingMode(.hierarchical)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Close")
+            }
+            .font(.subheadline)
+            .padding(.horizontal, 16)
+            .padding(.top, 14)
+            .padding(.bottom, 8)
             ScrollView {
                 LazyVStack(spacing: 12) {
                     ForEach(notLocalizedBands) { band in
@@ -612,8 +676,12 @@ struct SurveyMapView: View {
                 }
                 .padding(SoteriaDesign.pagePadding)
             }
-            .navigationTitle("Not Localized")
-            .navigationBarTitleDisplayMode(.inline)
+        }
+    }
+
+    private func setNotLocalized(_ open: Bool) {
+        withAnimation(.smooth(duration: 0.35)) {
+            showNotLocalized = open
         }
     }
 
@@ -698,5 +766,6 @@ struct SurveyMapView: View {
 }
 
 #Preview {
-    SurveyMapView(scanner: BLEScanner(), survey: SurveyEngine())
+    SurveyMapView(scanner: BLEScanner(), survey: SurveyEngine(),
+                  showNotLocalized: .constant(false))
 }

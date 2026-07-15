@@ -33,6 +33,7 @@ import Combine
 import ARKit
 import CoreMotion
 import CoreLocation
+import UIKit
 
 @MainActor
 final class SurveyEngine: NSObject, ObservableObject {
@@ -66,6 +67,14 @@ final class SurveyEngine: NSObject, ObservableObject {
     @Published private(set) var poseQuality: PoseQuality = .none
     @Published private(set) var phonePosition = CGPoint.zero      // meters, survey frame
     @Published private(set) var phoneHeading: CGFloat?            // radians, math convention
+    // Map-frame heading (math convention) derived from Core Location's
+    // gyro-fused compass — the same smooth signal Apple/Google Maps rotate the
+    // map by. `phoneHeading` above is ARKit's camera-forward projection: lower
+    // latency but jittery and pitch-sensitive (it stops updating when the phone
+    // tilts toward the ground), which made heading-up rotation lurch. The map
+    // now rotates by THIS instead; the raw AR heading remains a fallback until
+    // the compass has spoken.
+    @Published private(set) var phoneHeadingCompass: CGFloat?
     @Published private(set) var trail: [CGPoint] = []             // thinned walk path
     @Published private(set) var estimates: [String: BandLocationEstimate] = [:]
     // A marker reaches the map only after a DIRECT solve has accumulated
@@ -127,6 +136,23 @@ final class SurveyEngine: NSObject, ObservableObject {
     private var phoneAltitude: CGFloat = 0    // AR height above session origin (log-only)
     private var phonePitch: CGFloat = 0       // camera look pitch, rad (log-only)
     private var frameBrokeAt: Date?           // last ARKit frame-jump reset
+
+    // Resumed-survey frame re-anchoring. A frozen survey (backgrounded, or
+    // restored after an app kill) keeps all its evidence in the OLD survey
+    // frame — but a brand-new ARSession wakes in its own arbitrary frame.
+    // Raw AR poses are therefore rotated/offset back into the old frame:
+    // rotation comes from the compass (the old frame's north calibration is
+    // persisted), translation from pinning the current spot to the last
+    // recorded phone position. The residual position error equals whatever
+    // the operator walked while the survey was frozen — the movement-confirm
+    // machinery corrects band fixes if that ever matters. Until the anchor is
+    // known, pose intake stays gated (samples log as "no-pose").
+    private var frameAnchor: (rotation: CGFloat, offset: CGPoint)?
+    private var awaitingAnchor = false
+    private var pendingARPose: CGPoint?
+    private var pendingARHeading: CGFloat?
+    // ~1.5 s solve passes between periodic session saves (~15 s cadence).
+    private var solvesSinceSave = 0
 
     // The trail is nearly one-dimensional — almost no cross-track signal
     // information, the geometry that breeds mirror ambiguity. Drives a
@@ -205,12 +231,51 @@ final class SurveyEngine: NSObject, ObservableObject {
 
     // MARK: Lifecycle
 
+    override init() {
+        super.init()
+        // A previous run's survey (samples, estimates, trail, log) comes back
+        // from disk as a FROZEN survey; entering the map resumes it. Only the
+        // toolbar Refresh (survey.clear) starts over.
+        restoreSession()
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil, queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            Task { @MainActor in self.saveSession() }
+        }
+        // Force-quit: persist synchronously — a Task hop would never run in a
+        // dying process.
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.willTerminateNotification,
+            object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.saveSession() }
+        }
+    }
+
     func start(scanner: BLEScanner) {
         guard phase != .running else { return }
-        resetData()
+        // Frozen evidence (a backgrounded survey, or one restored from disk
+        // after a relaunch) is RESUMED, never wiped: sensors restart and new
+        // poses are re-anchored into the old survey frame. Only clear() —
+        // the Refresh path — discards evidence.
+        let resuming = phase == .ended
+            && (!samples.isEmpty || !estimates.isEmpty || debugLog.hasData)
+        if resuming {
+            prepareResume()
+            if !debugLog.hasData {
+                // The geometry snapshot survived but the recording didn't —
+                // begin a fresh log so the resumed survey still records.
+                debugLog.begin(mode: ARWorldTrackingConfiguration.isSupported ? "ar" : "pedometer")
+            }
+            debugLog.event("resume")
+        } else {
+            resetData()
+            debugLog.begin(mode: ARWorldTrackingConfiguration.isSupported ? "ar" : "pedometer")
+        }
         self.scanner = scanner
         phase = .running
-        debugLog.begin(mode: ARWorldTrackingConfiguration.isSupported ? "ar" : "pedometer")
 
         // Hop-0 raw RSSI straight from the advert stream. Relayed packets are
         // deliberately absent from this hook: their RSSI measures the nearest
@@ -242,19 +307,47 @@ final class SurveyEngine: NSObject, ObservableObject {
         }
     }
 
-    /// Freeze the survey: sensors off, results stay on screen/exportable.
+    /// Freeze the survey: sensors off, results stay on screen/exportable —
+    /// and persisted, so even an app kill right now loses nothing.
     func end() {
         guard phase == .running else { return }
         debugLog.event("survey-end")
         phase = .ended
         stopSensors()
+        saveSession()
     }
 
-    /// Leave survey results entirely (back to the live mesh map).
+    /// Discard the survey entirely — evidence, recording, AND the persisted
+    /// session. This is the Refresh path: the ONE gesture that starts over.
     func clear() {
         stopSensors()
         resetData()
+        debugLog.reset()
+        SessionStore.remove(Self.sessionFile)
         phase = .idle
+    }
+
+    /// Sensor/derived state for continuing a frozen survey without touching
+    /// its evidence. The next ARSession wakes in its own arbitrary frame, so
+    /// pose intake stays gated behind the compass re-anchor (awaitingAnchor);
+    /// the pedometer fallback needs no anchor — its compass headings are
+    /// already absolute once rotated through the preserved northAngle.
+    private func prepareResume() {
+        poseValid = false
+        poseHistory = []
+        lastPedometerDistance = 0
+        lastSampleAt = [:]           // old merge clocks mean nothing now
+        lastSampleWeight = [:]
+        mismatchStreak = [:]
+        relocating = []
+        signalShifted = []; signalShiftedAt = [:]
+        rssiEMA = [:]; trendLog = [:]
+        frameBrokeAt = nil
+        frameAnchor = nil
+        pendingARPose = nil
+        pendingARHeading = nil
+        awaitingAnchor = true
+        dirty = Set(samples.keys)
     }
 
     private func stopSensors() {
@@ -273,6 +366,7 @@ final class SurveyEngine: NSObject, ObservableObject {
         poseQuality = .none
         phonePosition = .zero
         phoneHeading = nil
+        phoneHeadingCompass = nil
         trail = []
         estimates = [:]
         localizedIDs = []
@@ -295,6 +389,10 @@ final class SurveyEngine: NSObject, ObservableObject {
         phonePitch = 0
         frameBrokeAt = nil
         trailIsStraight = false
+        frameAnchor = nil
+        awaitingAnchor = false
+        pendingARPose = nil
+        pendingARHeading = nil
     }
 
     // MARK: ARKit pose (primary)
@@ -323,8 +421,10 @@ final class SurveyEngine: NSObject, ObservableObject {
         guard mode == .ar, let frame = arSession?.currentFrame else { return }
         switch frame.camera.trackingState {
         case .normal:
-            poseQuality = .arGood
-            poseValid = true
+            // While a resumed survey waits for its frame anchor the pose is
+            // not yet usable — keep the operator on the "limited" banner.
+            poseQuality = awaitingAnchor ? .arLimited : .arGood
+            poseValid = !awaitingAnchor
         case .limited(let reason):
             // Keep using the pose — ARKit still outputs its best estimate —
             // but tell the operator the confidence dropped. Exception:
@@ -333,7 +433,7 @@ final class SurveyEngine: NSObject, ObservableObject {
             // (the pose keeps being read below so the frame-jump detector
             // sees the snap when it comes).
             poseQuality = .arLimited
-            poseValid = reason != .relocalizing
+            poseValid = reason != .relocalizing && !awaitingAnchor
         case .notAvailable:
             poseQuality = .arLimited
             poseValid = false
@@ -342,7 +442,7 @@ final class SurveyEngine: NSObject, ObservableObject {
         let t = frame.camera.transform
         // Map frame: x = AR world x, y = −(AR world z) — the horizontal
         // plane of the gravity-aligned session, "forward at start" up.
-        let pos = CGPoint(x: CGFloat(t.columns.3.x), y: CGFloat(-t.columns.3.z))
+        var pos = CGPoint(x: CGFloat(t.columns.3.x), y: CGFloat(-t.columns.3.z))
         // Height + camera pitch ride along into the debug log only (depth and
         // body-shadowing analysis on replayed walks); the solver stays 2-D.
         phoneAltitude = CGFloat(t.columns.3.y)
@@ -350,8 +450,35 @@ final class SurveyEngine: NSObject, ObservableObject {
         let fx = CGFloat(-t.columns.2.x)
         let fy = CGFloat(t.columns.2.z)
         phonePitch = asin(max(-1, min(1, CGFloat(-t.columns.2.y))))
-        if fx * fx + fy * fy > 0.05 {   // camera not pointing straight down
-            phoneHeading = atan2(fy, fx)
+        let rawHeading: CGFloat? = fx * fx + fy * fy > 0.05  // not pointing straight down
+            ? atan2(fy, fx)
+            : nil
+
+        if awaitingAnchor {
+            // Resumed survey in a fresh AR frame: hold the published position
+            // and heading at their restored values and only STAGE the raw
+            // pose — the compass callback derives the frame anchor from it.
+            pendingARPose = pos
+            if let rawHeading { pendingARHeading = rawHeading }
+            // No compass on this device → no rotation reference will ever
+            // come. Anchor position-only so the survey continues instead of
+            // staying frozen (rotation error is the price of the hardware).
+            if !CLLocationManager.headingAvailable() {
+                frameAnchor = (rotation: 0,
+                               offset: CGPoint(x: phonePosition.x - pos.x,
+                                               y: phonePosition.y - pos.y))
+                awaitingAnchor = false
+                debugLog.event("resume-anchored", detail: "no-compass")
+            }
+            return
+        }
+        if let anchor = frameAnchor {
+            pos = CGPoint(
+                x: anchor.offset.x + pos.x * cos(anchor.rotation) - pos.y * sin(anchor.rotation),
+                y: anchor.offset.y + pos.x * sin(anchor.rotation) + pos.y * cos(anchor.rotation))
+            if let rawHeading { phoneHeading = rawHeading + anchor.rotation }
+        } else if let rawHeading {
+            phoneHeading = rawHeading
         }
         updatePosition(pos)
     }
@@ -360,6 +487,13 @@ final class SurveyEngine: NSObject, ObservableObject {
 
     private func startPedometer() {
         mode = .pedometer
+        // A resumed survey needs no AR frame anchor in this mode: pedometer
+        // steps are rotated through the preserved northAngle and continue
+        // from the restored phonePosition — absolute in the old frame by
+        // construction (the same continuity the mid-survey AR→PDR fall-back
+        // relies on).
+        awaitingAnchor = false
+        frameAnchor = nil
         guard CMPedometer.isDistanceAvailable() else {
             poseQuality = .none
             return
@@ -808,6 +942,100 @@ final class SurveyEngine: NSObject, ObservableObject {
             let minor = max(0, tr / 2 - disc)
             return minor / max(tr / 2 + disc, 0.001) < 0.02   // σ ratio ≲ 1:7
         }()
+
+        // Periodic session autosave (~every 15 s of survey): backgrounding
+        // and terminate also save, but a crash must lose at most seconds.
+        solvesSinceSave += 1
+        if solvesSinceSave >= 10 {
+            solvesSinceSave = 0
+            saveSession()
+        }
+    }
+
+    // MARK: Session persistence
+
+    private static let sessionFile = "survey.json"
+
+    /// Codable mirror of everything a resumed survey needs. Deliberately NOT
+    /// persisted: poseHistory (a restored history would trip the frame-jump
+    /// detector against the new session's poses), per-band EMA/trend state
+    /// (rebuilds within seconds), and the streak/hint machinery (describes
+    /// moments, not state).
+    private struct SurveySnapshot: Codable {
+        struct GPSFix: Codable {
+            var lat: Double
+            var lon: Double
+            var hAcc: Double
+            var at: Date
+        }
+        var phonePosition: CGPoint
+        var northAngle: CGFloat?
+        var originGPS: GPSFix?
+        var trail: [CGPoint]
+        var samples: [String: [LocatorSample]]
+        var estimates: [String: BandLocationEstimate]
+        var localizedIDs: [String]
+        var peakOnTrail: [String: CGPoint]
+        var peakEMA: [String: CGFloat]
+        var lastSamplePos: [String: CGPoint]
+        var firstSampleAt: [String: Date]
+    }
+
+    private func saveSession() {
+        guard phase != .idle,
+              !samples.isEmpty || !estimates.isEmpty || debugLog.hasData else {
+            SessionStore.remove(Self.sessionFile)
+            return
+        }
+        let snapshot = SurveySnapshot(
+            phonePosition: phonePosition,
+            northAngle: northAngle,
+            originGPS: originGPS.map {
+                SurveySnapshot.GPSFix(lat: $0.coordinate.latitude,
+                                      lon: $0.coordinate.longitude,
+                                      hAcc: $0.horizontalAccuracy,
+                                      at: $0.timestamp)
+            },
+            trail: trail,
+            samples: samples,
+            estimates: estimates,
+            localizedIDs: Array(localizedIDs),
+            peakOnTrail: peakOnTrail,
+            peakEMA: peakEMA,
+            lastSamplePos: lastSamplePos,
+            firstSampleAt: firstSampleAt
+        )
+        SessionStore.save(snapshot, to: Self.sessionFile)
+    }
+
+    private func restoreSession() {
+        guard let s = SessionStore.load(SurveySnapshot.self,
+                                        from: Self.sessionFile) else { return }
+        _ = debugLog.restore()   // reattach the JSONL recording (appends from here)
+        phonePosition = s.phonePosition
+        northAngle = s.northAngle
+        filteredNorthAngle = s.northAngle
+        originGPS = s.originGPS.map {
+            CLLocation(coordinate: CLLocationCoordinate2D(latitude: $0.lat,
+                                                          longitude: $0.lon),
+                       altitude: 0,
+                       horizontalAccuracy: $0.hAcc,
+                       verticalAccuracy: -1,
+                       timestamp: $0.at)
+        }
+        trail = s.trail
+        samples = s.samples
+        estimates = s.estimates
+        localizedIDs = Set(s.localizedIDs)
+        peakOnTrail = s.peakOnTrail
+        peakEMA = s.peakEMA
+        lastSamplePos = s.lastSamplePos
+        firstSampleAt = s.firstSampleAt
+        pendingBands = samples.keys.filter { !localizedIDs.contains($0) }.sorted()
+        dirty = Set(samples.keys)
+        // Restored surveys wake FROZEN — sensors stay off until the operator
+        // next enters the map, whose start() call resumes (and re-anchors).
+        phase = .ended
     }
 
     /// Blend a fresh direct solve into the displayed estimate. Mesh-placed or
@@ -934,7 +1162,31 @@ extension SurveyEngine: CLLocationManagerDelegate {
             // pointer and uses the compass only to anchor that frame to north.
             self.compassRadians = compass
             if self.mode == .pedometer {
-                self.phoneHeading = (self.northAngle ?? .pi / 2) - compass
+                let mapHeading = (self.northAngle ?? .pi / 2) - compass
+                self.phoneHeading = mapHeading
+                self.phoneHeadingCompass = mapHeading
+                return
+            }
+            if self.awaitingAnchor {
+                // Resume re-anchor: rotate the NEW AR frame so the camera's
+                // compass bearing agrees with the OLD frame's persisted north
+                // calibration, and pin the current spot to the last recorded
+                // position. (Without an old north there is no rotational
+                // reference between the frames — anchor position-only.)
+                guard let rawHeading = self.pendingARHeading,
+                      let rawPos = self.pendingARPose else { return }
+                let rotation = self.northAngle.map { $0 - compass - rawHeading } ?? 0
+                self.frameAnchor = (
+                    rotation: rotation,
+                    offset: CGPoint(
+                        x: self.phonePosition.x - (rawPos.x * cos(rotation) - rawPos.y * sin(rotation)),
+                        y: self.phonePosition.y - (rawPos.x * sin(rotation) + rawPos.y * cos(rotation))))
+                // Continue refining the old calibration rather than starting
+                // a fresh filter fight against it.
+                self.filteredNorthAngle = self.northAngle
+                self.awaitingAnchor = false
+                self.debugLog.event("resume-anchored",
+                                    detail: String(format: "rot %.2f rad", rotation))
                 return
             }
             guard let phi = self.phoneHeading else { return }
@@ -958,6 +1210,14 @@ extension SurveyEngine: CLLocationManagerDelegate {
                 self.filteredNorthAngle = measuredNorth
             }
             self.northAngle = self.filteredNorthAngle
+            // Smooth map-frame device heading straight off the fused compass:
+            // north in the survey frame minus the compass bearing. north is a
+            // slowly-filtered calibration (near-constant while the operator only
+            // turns), so this tracks the compass needle directly — smooth, and
+            // free of the AR heading's pitch jitter. Drives the heading-up map.
+            if let north = self.northAngle {
+                self.phoneHeadingCompass = north - compass
+            }
         }
     }
 }

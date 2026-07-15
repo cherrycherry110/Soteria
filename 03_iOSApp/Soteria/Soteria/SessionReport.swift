@@ -264,6 +264,7 @@ enum SessionReport {
                 parts.append("\(id.age) years old")
             }
             parts.append(id.gender)
+            if let ssn = id.ssn { parts.append("SSN \(ssn)") }
             return parts.joined(separator: " · ")
         }
         if band.hasIdentity {

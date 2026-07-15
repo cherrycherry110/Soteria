@@ -24,8 +24,8 @@ import CoreBluetooth
 // self-identifying.
 enum BuildInfo {
     static let stage   = "ALPHA"
-    static let version = "2.0"
-    static let date    = "2026-07-13 20:22"
+    static let version = "2.1"
+    static let date    = "2026-07-15 22:41"
 }
 
 struct IdentityDraft: Equatable {
@@ -33,6 +33,7 @@ struct IdentityDraft: Equatable {
     var lastName:  String = ""
     var birthday:  Date   = Calendar.current.date(byAdding: .year, value: -30, to: Date()) ?? Date()
     var gender:    Gender = .masculine
+    var socialSecurityNumber: String = ""   // optional 5th wire field
 
     enum Gender: String, CaseIterable, Identifiable {
         case masculine
@@ -61,9 +62,11 @@ struct IdentityDraft: Equatable {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// Pipe-delimited wire format: `"<First> <Last>|<Age>|<Gender>|<YYYY-MM-DD>"`.
-    /// The birthday is the 4th field; Soteria reads it when present and falls
-    /// back to the 3-field shape for identities from older builds.
+    /// Pipe-delimited wire format:
+    /// `"<First> <Last>|<Age>|<Gender>|<YYYY-MM-DD>|<SSN>"`.
+    /// The birthday is the 4th field and the social-security number an optional
+    /// 5th (omitted entirely when blank); Soteria reads each when present and
+    /// falls back to the shorter shapes for identities from older builds.
     ///
     /// The wire date must be locale/timezone-independent: always Gregorian
     /// (a phone set to e.g. the Buddhist calendar must not bake year 2569
@@ -93,7 +96,12 @@ struct IdentityDraft: Equatable {
         let comps = gregorian.dateComponents([.year, .month, .day], from: birthday)
         let isoBirthday = String(format: "%04d-%02d-%02d",
                                  comps.year ?? 0, comps.month ?? 0, comps.day ?? 0)
-        let str = "\(fullName)|\(max(0, age))|\(gender.rawValue)|\(isoBirthday)"
+        var str = "\(fullName)|\(max(0, age))|\(gender.rawValue)|\(isoBirthday)"
+        // SSN is optional: only occupy the 5th wire field (and its byte budget)
+        // when the operator actually entered one. Sanitized like the names so a
+        // stray `|` can't shift the wire layout.
+        let trimmedSSN = Self.sanitized(socialSecurityNumber)
+        if !trimmedSSN.isEmpty { str += "|\(trimmedSSN)" }
         guard let data = str.data(using: .utf8),
               data.count <= Self.maxPayloadBytes else { return nil }
         return data
@@ -109,7 +117,6 @@ struct ContentView: View {
     @StateObject private var scanner = BLEScanner()
     @State private var showInjected = false   // collapsed by default — these
                                               //   bands are "done"
-    @State private var showRefreshConfirmation = false
     @State private var expandedBands: Set<UUID> = []
     @State private var drafts: [UUID: IdentityDraft] = [:]
     @State private var clearConfirmationBandID: UUID?
@@ -138,24 +145,25 @@ struct ContentView: View {
                 .navigationTitle("Inject")
                 .toolbar {
                     ToolbarItem(placement: .topBarTrailing) {
-                        Button {
-                            showRefreshConfirmation = true
+                        // Morphs open from the toolbar bubble (same treatment as
+                        // Soteria's share/SOS controls) instead of a modal alert.
+                        Menu {
+                            Section("Clear all bands and restart the scan? Draft form data is kept.") {
+                                Button(role: .destructive) {
+                                    expandedBands.removeAll()
+                                    scanner.refresh()
+                                } label: {
+                                    Label("Refresh list", systemImage: "arrow.clockwise")
+                                }
+                            }
                         } label: {
                             Image(systemName: "arrow.clockwise")
                                 .foregroundStyle(.primary)
                         }
+                        .menuOrder(.fixed)
                         .tint(.primary)
                         .accessibilityLabel("Refresh list")
                     }
-                }
-                .alert("Refresh band list?", isPresented: $showRefreshConfirmation) {
-                    Button("Cancel", role: .cancel) {}
-                    Button("Refresh", role: .destructive) {
-                        expandedBands.removeAll()
-                        scanner.refresh()
-                    }
-                } message: {
-                    Text("This clears every discovered band and restarts the scan. Draft form data is kept.")
                 }
                 .alert(
                     "Clear injected data?",
@@ -555,6 +563,12 @@ private struct BandRow: View, Equatable {
                         }
                         .pickerStyle(.segmented)
                     }
+                    labeledField("Social No.") {
+                        TextField("e.g. 123-45-6789", text: $draft.socialSecurityNumber)
+                            .keyboardType(.numbersAndPunctuation)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                    }
                 }
             }
 
@@ -564,7 +578,7 @@ private struct BandRow: View, Equatable {
             // 96-byte identity slot — say so instead of leaving the Inject
             // button mysteriously disabled.
             if showFormFields, draftTooLong {
-                Text("This name is too long to fit on the band — shorten it to inject.")
+                Text("This data is too long to fit on the band — shorten a field to inject.")
                     .font(.caption)
                     .foregroundStyle(SoteriaDesign.emergency)
             }

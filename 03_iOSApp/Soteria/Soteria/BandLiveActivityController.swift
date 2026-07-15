@@ -84,6 +84,25 @@ final class BandLiveActivityController {
         }
     }
 
+    /// Synchronous teardown for applicationWillTerminate: the user swiped the
+    /// app away, so the lock-screen banner must die WITH it. stop()'s fire-
+    /// and-forget Tasks never get to run in a dying process — here the ending
+    /// work runs on a detached task while the (already doomed) main thread
+    /// blocks briefly until it lands. If iOS killed us from suspension instead
+    /// (no callback fires), the next-launch orphan sweep in sync() cleans up.
+    func terminate() {
+        lastContent = nil
+        activity = nil
+        let done = DispatchSemaphore(value: 0)
+        Task.detached(priority: .userInitiated) {
+            for orphan in Activity<BandActivityAttributes>.activities {
+                await orphan.end(nil, dismissalPolicy: .immediate)
+            }
+            done.signal()
+        }
+        _ = done.wait(timeout: .now() + 2)
+    }
+
     private func start(with content: BandActivityAttributes.ContentState) {
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
         // Requesting throws while the app is backgrounded — stay silent and
@@ -106,10 +125,9 @@ final class BandLiveActivityController {
             reachable: reachable.count,
             sos: reachable.filter(\.isEmergency).count,
             closestID: closest?.id,
-            // First name only, exactly like the mesh map's node labels.
-            closestName: closest.flatMap {
-                $0.identity?.name.split(separator: " ").first.map(String.init)
-            },
+            // Compact "A. Kaiser" form — the same abbreviation the list rows and
+            // map labels use, so the lock screen reads as the same product.
+            closestName: closest?.identity?.abbreviatedName,
             closestBars: closest.map { SignalScale.bars(rssi: $0.rssi) } ?? 0
         )
     }

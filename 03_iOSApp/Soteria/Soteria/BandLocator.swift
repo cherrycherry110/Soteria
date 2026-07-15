@@ -33,14 +33,14 @@ import CoreGraphics
 /// One RSSI observation taken at a known phone position (survey frame, meters).
 /// (The whole file is `nonisolated`: pure value math, safely callable from the
 /// engine's detached solver tasks without bouncing through the main actor.)
-nonisolated struct LocatorSample {
+nonisolated struct LocatorSample: Codable {
     let x: CGFloat
     let y: CGFloat
     let rssi: CGFloat      // dBm (negative)
 }
 
 /// Where the solver thinks one band is, and how sure it is.
-nonisolated struct BandLocationEstimate: Identifiable, Equatable {
+nonisolated struct BandLocationEstimate: Identifiable, Equatable, Codable {
     let id: String              // mesh id ("A1B2C3")
     var position: CGPoint       // meters, survey frame
     var sigmaMajor: CGFloat     // 1-σ uncertainty ellipse, meters
