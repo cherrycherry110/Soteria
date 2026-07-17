@@ -55,9 +55,17 @@ final class SurveyLog {
     /// meta line's ISO stamp and appends from there. False = nothing usable
     /// on disk (caller starts fresh with begin() when the survey next runs).
     func restore() -> Bool {
-        guard let data = try? Data(contentsOf: SessionStore.url(Self.fileName)),
-              !data.isEmpty,
-              let text = String(data: data, encoding: .utf8) else { return false }
+        let url = SessionStore.url(Self.fileName)
+        guard var data = try? Data(contentsOf: url), !data.isEmpty else { return false }
+        // A kill mid-append can tear the last line (no trailing newline). Drop
+        // the fragment before reattaching, otherwise the next append would
+        // concatenate onto it and corrupt one JSONL row permanently.
+        if data.last != UInt8(ascii: "\n") {
+            guard let cut = data.lastIndex(of: UInt8(ascii: "\n")) else { return false }
+            data = data.prefix(through: cut)
+            try? data.write(to: url, options: .atomic)
+        }
+        guard let text = String(data: data, encoding: .utf8) else { return false }
         let existing = text.split(separator: "\n", omittingEmptySubsequences: true)
         guard let meta = existing.first, meta.contains("\"type\":\"meta\"") else { return false }
         if let range = meta.range(of: "\"started\":\""),
@@ -141,8 +149,19 @@ final class SurveyLog {
     }
 
     private func append(_ line: String) {
-        lineCount += 1
-        try? handle?.write(contentsOf: Data((line + "\n").utf8))
+        // Count only rows that actually reached the file — a failed open must
+        // not advance hasData/caps and report a recording that was never
+        // written. A nil handle retries the open so a transient failure
+        // (protected data at a background relaunch) self-heals.
+        if handle == nil { openFile(truncate: false) }
+        guard let handle else { return }
+        do {
+            try handle.write(contentsOf: Data((line + "\n").utf8))
+            lineCount += 1
+        } catch {
+            try? handle.close()
+            self.handle = nil
+        }
     }
 
     private func fmt(_ v: CGFloat) -> String { String(format: "%.2f", Double(v)) }

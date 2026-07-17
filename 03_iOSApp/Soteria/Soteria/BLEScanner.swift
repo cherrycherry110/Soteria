@@ -209,9 +209,18 @@ final class BLEScanner: NSObject, ObservableObject {
     // True between didEnterBackground and willEnterForeground — switches the
     // reachability demotion to the long background window.
     private var inBackground = false
+    // bands.json exists but could not be READ at launch (data protection
+    // before first unlock during a background relaunch, transient I/O).
+    // Cleared by the first successful restore; while set, saves must neither
+    // delete nor overwrite the intact file.
+    private var restoreFailed = false
 
     override init() {
         super.init()
+        // A background state-restoration relaunch never fires
+        // didEnterBackground — seed the flag from the real state so restored
+        // bands aren't judged on the short foreground window.
+        inBackground = UIApplication.shared.applicationState == .background
         // A previous run's session (bands, identities, mesh material) comes
         // back from disk before any radio work — reopening the app continues
         // the search where it stopped. Only the toolbar Refresh starts over.
@@ -281,14 +290,22 @@ final class BLEScanner: NSObject, ObservableObject {
         isScanning = false
     }
 
-    func wakeAll() {
+    /// Returns how many bands actually got a wake enqueued. After a session
+    /// restore, reachable-LOOKING bands can have no CBPeripheral yet (none
+    /// survives a relaunch) — the UI must not pretend an SOS went out when
+    /// nothing could be commanded.
+    @discardableResult
+    func wakeAll() -> Int {
         // Seed SOS over GATT on every directly reachable band. Each newly
         // ACTIVE band then wake-floods that state through the bracelet mesh;
         // relay-only bands have no direct peripheral to command from iOS.
+        var sent = 0
         for (mesh, peripheral) in peripheralForMesh {
             guard bandsByMesh[mesh]?.isReachable == true else { continue }
             enqueue(PendingOp(peripheral: peripheral, kind: .writeCmd(Self.cmdWake)))
+            sent += 1
         }
+        return sent
     }
 
     func blink(band: DiscoveredBand) {
@@ -657,6 +674,15 @@ final class BLEScanner: NSObject, ObservableObject {
     }
 
     private func saveSession() {
+        // A session we failed to READ is still intact on disk. Retry the
+        // restore (the file becomes readable once the phone unlocks) and
+        // never delete or overwrite it until one succeeds — the old empty
+        // guard here used to destroy hours of cached identities ~15 s after
+        // any relaunch whose restore failed.
+        if restoreFailed {
+            restoreSession()
+            if restoreFailed { return }
+        }
         guard !bandsByMesh.isEmpty else {
             SessionStore.remove(Self.sessionFile)
             return
@@ -676,24 +702,41 @@ final class BLEScanner: NSObject, ObservableObject {
 
     private func restoreSession() {
         guard let snapshot = SessionStore.load(ScannerSnapshot.self,
-                                               from: Self.sessionFile) else { return }
+                                               from: Self.sessionFile) else {
+            // Distinguish "no saved session" from "couldn't READ one" —
+            // (data protection before first unlock, transient I/O). While the
+            // flag is set, saveSession retries instead of clobbering.
+            restoreFailed = SessionStore.exists(Self.sessionFile)
+            return
+        }
+        restoreFailed = false
         sessionStart = snapshot.sessionStart
         let now = Date()
         for var band in snapshot.bands {
+            // Merge-only: on a RETRY after a failed launch restore, bands
+            // already heard live must never be clobbered by stale disk state.
+            guard bandsByMesh[band.id] == nil else { continue }
             // No peripheral survives a relaunch, and the saved reachability
             // flags describe the moment of the save — recompute them for NOW
             // so a band saved "live" hours ago doesn't flash green at launch.
             band.canConnect = false
             let elapsed = now.timeIntervalSince(band.lastSeen)
-            band.isReachable = elapsed < Self.unreachableAfter
+            // Same window the 1 Hz loop applies — a background relaunch gets
+            // the long background threshold, not the 30 s foreground one.
+            band.isReachable = elapsed < (inBackground
+                ? Self.unreachableAfterBackground : Self.unreachableAfter)
             band.isLost = band.isReachable && elapsed >= (band.advState != 0
                 ? Self.lostAfterActive : Self.lostAfterStandby)
             bandsByMesh[band.id] = band
         }
-        neighborReports = snapshot.neighborReports.mapValues {
-            $0.mapValues { ($0.rssi, $0.at) }
+        for (reporter, links) in snapshot.neighborReports
+        where neighborReports[reporter] == nil {
+            neighborReports[reporter] = links.mapValues { ($0.rssi, $0.at) }
         }
-        phoneDirectRssi = snapshot.phoneDirectRssi.mapValues { ($0.rssi, $0.at) }
+        for (id, sample) in snapshot.phoneDirectRssi
+        where phoneDirectRssi[id] == nil {
+            phoneDirectRssi[id] = (sample.rssi, sample.at)
+        }
         republishBands()
         rebuildMeshEdges()
     }

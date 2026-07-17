@@ -38,6 +38,30 @@ private final class SurveyMapMotion {
     var mapRotation: CGFloat = 0
     var lastFrame: Date?
 
+    // Critically damped spring state. The old first-order exponential reset
+    // its chase velocity at every stepped target update, so the dot and the
+    // heading-up rotation moved in a subtle fast-then-decaying pulse between
+    // publishes; carrying velocity across steps makes the glide C1-continuous
+    // (the Maps feel). ω ≈ 2/τ of the old blends → same settle time.
+    private var positionVelocity = CGVector(dx: 0, dy: 0)
+    private var headingVelocity: CGFloat = 0
+    private var rotationVelocity: CGFloat = 0
+    private static let positionOmega: CGFloat = 12
+    private static let angleOmega: CGFloat = 18
+
+    // Per-band display smoothing toward the latest solve: bubbles/ellipses
+    // used to hop in discrete ~1.5 s solver steps beside the 60 Hz phone
+    // glide. Display-only; ≥3 m jumps pass through instantly — the honesty
+    // snaps (relocation, mesh→direct) live in SurveyEngine.smoothed, this
+    // only removes the staircase between solve publications.
+    struct BandDisplay {
+        var position: CGPoint
+        var sigmaMajor: CGFloat
+        var sigmaMinor: CGFloat
+        var orientation: CGFloat
+    }
+    private var bands: [String: BandDisplay] = [:]
+
     func step(at date: Date, targetPosition: CGPoint, targetHeading: CGFloat?,
               targetRotation: CGFloat) -> TimeInterval {
         guard let previous = lastFrame else {
@@ -49,24 +73,96 @@ private final class SurveyMapMotion {
         }
         let dt = min(0.1, max(1.0 / 240.0, date.timeIntervalSince(previous)))
         lastFrame = date
-        let positionBlend = CGFloat(1 - exp(-dt / 0.16))
-        let angleBlend = CGFloat(1 - exp(-dt / 0.11))
-        phonePosition.x += (targetPosition.x - phonePosition.x) * positionBlend
-        phonePosition.y += (targetPosition.y - phonePosition.y) * positionBlend
+        let dtF = CGFloat(dt)
+
+        // A resume or frame break repositions the phone wholesale — snap
+        // instead of gliding meters of fictional travel across the map.
+        if hypot(targetPosition.x - phonePosition.x,
+                 targetPosition.y - phonePosition.y) > 10 {
+            phonePosition = targetPosition
+            positionVelocity = CGVector(dx: 0, dy: 0)
+        } else {
+            (phonePosition.x, positionVelocity.dx) = Self.spring(
+                from: phonePosition.x, velocity: positionVelocity.dx,
+                to: targetPosition.x, omega: Self.positionOmega, dt: dtF)
+            (phonePosition.y, positionVelocity.dy) = Self.spring(
+                from: phonePosition.y, velocity: positionVelocity.dy,
+                to: targetPosition.y, omega: Self.positionOmega, dt: dtF)
+        }
         if let targetHeading {
-            phoneHeading = blendAngle(phoneHeading ?? targetHeading,
-                                      targetHeading, amount: angleBlend)
+            let current = phoneHeading ?? targetHeading
+            let delta = atan2(sin(targetHeading - current),
+                              cos(targetHeading - current))
+            let (next, v) = Self.spring(from: current, velocity: headingVelocity,
+                                        to: current + delta,
+                                        omega: Self.angleOmega, dt: dtF)
+            phoneHeading = next
+            headingVelocity = v
         } else {
             phoneHeading = nil
+            headingVelocity = 0
         }
-        mapRotation = blendAngle(mapRotation, targetRotation, amount: angleBlend)
+        let rotationDelta = atan2(sin(targetRotation - mapRotation),
+                                  cos(targetRotation - mapRotation))
+        let (nextRotation, rotationV) = Self.spring(
+            from: mapRotation, velocity: rotationVelocity,
+            to: mapRotation + rotationDelta,
+            omega: Self.angleOmega, dt: dtF)
+        mapRotation = nextRotation
+        rotationVelocity = rotationV
         return dt
     }
 
-    private func blendAngle(_ current: CGFloat, _ target: CGFloat,
-                            amount: CGFloat) -> CGFloat {
-        let delta = atan2(sin(target - current), cos(target - current))
-        return current + delta * amount
+    func display(for estimate: BandLocationEstimate, dt: TimeInterval) -> BandDisplay {
+        let target = BandDisplay(position: estimate.position,
+                                 sigmaMajor: estimate.sigmaMajor,
+                                 sigmaMinor: estimate.sigmaMinor,
+                                 orientation: estimate.orientation)
+        guard var current = bands[estimate.id] else {
+            bands[estimate.id] = target
+            return target
+        }
+        if hypot(target.position.x - current.position.x,
+                 target.position.y - current.position.y) >= 3 {
+            bands[estimate.id] = target
+            return target
+        }
+        let blend = CGFloat(1 - exp(-dt / 0.35))
+        current.position.x += (target.position.x - current.position.x) * blend
+        current.position.y += (target.position.y - current.position.y) * blend
+        current.sigmaMajor += (target.sigmaMajor - current.sigmaMajor) * blend
+        current.sigmaMinor += (target.sigmaMinor - current.sigmaMinor) * blend
+        // Ellipse orientation is π-periodic: blend on the doubled angle.
+        let delta = atan2(sin(2 * (target.orientation - current.orientation)),
+                          cos(2 * (target.orientation - current.orientation))) / 2
+        current.orientation += delta * blend
+        bands[estimate.id] = current
+        return current
+    }
+
+    /// Where a band is currently DRAWN (it can trail its estimate mid-blend);
+    /// hit-testing must match the pixels, not the raw target.
+    func displayedPosition(of id: String, fallback: CGPoint) -> CGPoint {
+        bands[id]?.position ?? fallback
+    }
+
+    func prune(keeping ids: Set<String>) {
+        guard bands.keys.contains(where: { !ids.contains($0) }) else { return }
+        bands = bands.filter { ids.contains($0.key) }
+    }
+
+    /// One closed-form step of a critically damped spring
+    /// (x″ = −ω²(x − target) − 2ωx′): position AND velocity stay continuous
+    /// across target changes, which is exactly what the exponential lacked.
+    private static func spring(from x: CGFloat, velocity v: CGFloat,
+                               to target: CGFloat, omega: CGFloat,
+                               dt: CGFloat) -> (CGFloat, CGFloat) {
+        let dx = x - target
+        let b = v + omega * dx
+        let e = exp(-omega * dt)
+        let next = target + (dx + b * dt) * e
+        let nextV = (b - omega * (dx + b * dt)) * e
+        return (next, nextV)
     }
 }
 
@@ -98,6 +194,15 @@ struct SurveyMapView: View {
 
     /// Only SOS people with a latched, reliable direct fix belong on the map.
     private var visibleEstimates: [BandLocationEstimate] {
+        visibleEstimates(bandsByID: bandsByID)
+    }
+
+    /// The parameterized form lets the 60 Hz Canvas evaluate `bandsByID` ONCE
+    /// per frame — as computed properties, every nested access rebuilt the
+    /// whole dictionary (~18 rebuilds/frame at six bands).
+    private func visibleEstimates(
+        bandsByID: [String: DiscoveredBand]
+    ) -> [BandLocationEstimate] {
         survey.localizedEstimates.values
             .filter { bandsByID[$0.id]?.isEmergency == true }
             .sorted { $0.id < $1.id }
@@ -166,7 +271,8 @@ struct SurveyMapView: View {
                        y: viewport.fitCenter.y - rx * sinR + ry * cosR)
     }
 
-    private func updateFit(size: CGSize, frameInterval: TimeInterval) {
+    private func updateFit(size: CGSize, frameInterval: TimeInterval,
+                           visible: [BandLocationEstimate]) {
         viewport.size = size
         guard !viewport.locked else { return }
         var minX = motion.phonePosition.x - 2, maxX = motion.phonePosition.x + 2
@@ -175,7 +281,7 @@ struct SurveyMapView: View {
             minX = min(minX, p.x - margin); maxX = max(maxX, p.x + margin)
             minY = min(minY, p.y - margin); maxY = max(maxY, p.y + margin)
         }
-        for estimate in visibleEstimates {
+        for estimate in visible {
             include(estimate.position,
                     margin: estimate.sigmaMajor * BandLocationEstimate.k95)
         }
@@ -238,13 +344,18 @@ struct SurveyMapView: View {
             TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { timeline in
                 Canvas { context, size in
                     let now = timeline.date
+                    let byID = bandsByID
+                    let visible = visibleEstimates(bandsByID: byID)
                     let dt = motion.step(at: now,
                                          targetPosition: survey.phonePosition,
                                          targetHeading: survey.phoneHeadingCompass ?? survey.phoneHeading,
                                          targetRotation: targetMapRotation)
-                    updateFit(size: size, frameInterval: dt)
+                    motion.prune(keeping: Set(visible.map(\.id)))
+                    updateFit(size: size, frameInterval: dt, visible: visible)
                     drawGrid(context: context, size: size)
-                    drawEstimates(context: context, now: now)
+                    drawTrail(context: context)
+                    drawEstimates(context: context, now: now, dt: dt,
+                                  visible: visible, bandsByID: byID)
                     drawPhone(context: context)
                     drawScaleBar(context: context, size: size)
                 }
@@ -304,7 +415,9 @@ struct SurveyMapView: View {
         let tolerance = max(SurveyMapStyle.nodeRadius * visualScale, 34)
         var best: (id: String, distance: CGFloat)?
         for estimate in visibleEstimates {
-            let p = screenPoint(estimate.position)
+            // Hit-test the DRAWN position (display blend), not the raw target.
+            let p = screenPoint(motion.displayedPosition(of: estimate.id,
+                                                         fallback: estimate.position))
             let d = hypot(p.x - screen.x, p.y - screen.y)
             if d < tolerance && d < (best?.distance ?? .infinity) {
                 best = (estimate.id, d)
@@ -351,22 +464,54 @@ struct SurveyMapView: View {
         }
     }
 
-    private func drawEstimates(context: GraphicsContext, now: Date) {
+    /// Faded breadcrumb of the walked path — makes survey coverage visible,
+    /// so the "walk an L" / perpendicular-leg hints have something on screen
+    /// to act against. Display-only: reads the already-thinned published
+    /// trail; nothing here feeds the solver.
+    private func drawTrail(context: GraphicsContext) {
+        let trail = survey.trail
+        guard trail.count >= 2 else { return }
+        // The trail caps at 3000 points; stroking every one at 60 Hz would
+        // outweigh all other layers. ≤ ~400 segments keeps the shape.
+        let step = max(1, trail.count / 400)
+        var path = Path()
+        path.move(to: screenPoint(trail[0]))
+        var i = step
+        while i < trail.count {
+            path.addLine(to: screenPoint(trail[i]))
+            i += step
+        }
+        // Bridge the last thinned point to the live dot.
+        path.addLine(to: screenPoint(motion.phonePosition))
+        context.stroke(path,
+                       with: .color(SoteriaDesign.normal.opacity(0.25)),
+                       style: StrokeStyle(lineWidth: max(1, 1.5 * visualScale),
+                                          lineCap: .round, lineJoin: .round))
+    }
+
+    private func drawEstimates(context: GraphicsContext, now: Date,
+                               dt: TimeInterval,
+                               visible: [BandLocationEstimate],
+                               bandsByID: [String: DiscoveredBand]) {
         let mapScale = viewport.fitScale * zoom
         let symbolScale = visualScale
-        for estimate in visibleEstimates {
+        for estimate in visible {
             guard let band = bandsByID[estimate.id] else { continue }
-            let center = screenPoint(estimate.position)
+            // Per-frame display blend toward the latest solve (display-only;
+            // big jumps snap through) — raw values stepped every ~1.5 s next
+            // to the 60 Hz phone glide.
+            let display = motion.display(for: estimate, dt: dt)
+            let center = screenPoint(display.position)
             let disconnected = band.isLost || !band.isReachable
             let color = disconnected ? SoteriaDesign.unavailable : SoteriaDesign.emergency
 
             let k = BandLocationEstimate.k95
             let nodeRadius = SurveyMapStyle.nodeRadius * symbolScale
-            let rx = max(estimate.sigmaMajor * k * mapScale, nodeRadius)
-            let ry = max(estimate.sigmaMinor * k * mapScale, nodeRadius)
+            let rx = max(display.sigmaMajor * k * mapScale, nodeRadius)
+            let ry = max(display.sigmaMinor * k * mapScale, nodeRadius)
             context.drawLayer { layer in
                 layer.translateBy(x: center.x, y: center.y)
-                layer.rotate(by: .radians(-(estimate.orientation + motion.mapRotation)))
+                layer.rotate(by: .radians(-(display.orientation + motion.mapRotation)))
                 let rect = CGRect(x: -rx, y: -ry, width: rx * 2, height: ry * 2)
                 layer.fill(Path(ellipseIn: rect), with: .color(color.opacity(0.13)))
                 layer.stroke(Path(ellipseIn: rect),

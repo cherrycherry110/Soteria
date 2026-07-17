@@ -40,6 +40,10 @@ enum SessionStore {
         return try? JSONDecoder().decode(type, from: data)
     }
 
+    static func exists(_ name: String) -> Bool {
+        FileManager.default.fileExists(atPath: url(name).path)
+    }
+
     static func remove(_ name: String) {
         try? FileManager.default.removeItem(at: url(name))
     }

@@ -13,8 +13,8 @@ import CoreBluetooth
 // self-identifying.
 enum BuildInfo {
     static let stage   = "ALPHA"
-    static let version = "5.2.1"
-    static let date    = "2026-07-16 00:01"
+    static let version = "5.3"
+    static let date    = "2026-07-17 14:05"
 }
 
 enum BandSortOption: String, CaseIterable, Identifiable {
@@ -51,6 +51,10 @@ struct ContentView: View {
     // stays presented through the send: confirm phase → red "Sending…" phase
     // → auto-dismiss when the wake queue drains.
     @State private var showSOSConfirm = false
+    // Set when Send SOS found nothing commandable (restored/mesh-only bands
+    // have no direct peripheral) — the bubble must SAY so, not dismiss as if
+    // the SOS went out.
+    @State private var sosNoTargets = false
     // Mirrors the map's inflated "Not Localized" glass panel: while it is
     // open it covers the bottom-right corner, so the floating list/map
     // switch (which is drawn ABOVE SurveyMapView in this ZStack) must hide.
@@ -338,6 +342,7 @@ struct ContentView: View {
         // item is tapped, but this bubble must stay up through the send to
         // show the red "Sending…" phase, then retire itself.
         Button {
+            sosNoTargets = false
             showSOSConfirm = true
         } label: {
             Image(systemName: "sos")
@@ -372,13 +377,30 @@ struct ContentView: View {
                 Text("Sending…")
                     .font(.headline)
                     .foregroundStyle(.white)
+            } else if sosNoTargets {
+                // Nothing was commandable — restored and mesh-only bands have
+                // no direct peripheral. Dismissing silently here read exactly
+                // like a successful send.
+                Text("No direct link to any band yet — move closer and retry.")
+                    .font(.subheadline.weight(.semibold))
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 16)
             } else {
                 Button(role: .destructive) {
-                    scanner.wakeAll()
-                    // busyCount updates synchronously in wakeAll; if nothing
-                    // could be commanded (e.g. every band is mesh-only, no
-                    // direct peripheral), there is no sending phase to show.
-                    if !isSendingSOS { showSOSConfirm = false }
+                    let sent = scanner.wakeAll()
+                    // busyCount updates synchronously in wakeAll; zero
+                    // enqueued wakes means no band could be commanded — say
+                    // so instead of dismissing as if the SOS went out.
+                    if sent == 0 {
+                        sosNoTargets = true
+                        Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: 2_500_000_000)
+                            sosNoTargets = false
+                            showSOSConfirm = false
+                        }
+                    } else if !isSendingSOS {
+                        showSOSConfirm = false
+                    }
                 } label: {
                     Text("Send SOS")
                         .font(.headline)
@@ -709,7 +731,13 @@ struct BandRow: View {
                         .foregroundStyle(.secondary)
                 }
                 if !band.canConnect {
-                    Label("Reached via \(band.hops) relay\(band.hops == 1 ? "" : "s") — identity received over the mesh. Move into direct range to ping.",
+                    // hops == 0 with no peripheral is NOT a mesh relay: it is
+                    // a stale/restored direct link (a session restore keeps
+                    // hops but never a CBPeripheral) — "via 0 relays" claimed
+                    // mesh provenance for a GATT-read identity.
+                    Label(band.hops > 0
+                            ? "Reached via \(band.hops) relay\(band.hops == 1 ? "" : "s") — identity received over the mesh. Move into direct range to ping."
+                            : "Direct link lost — showing cached data. Move into direct range to ping.",
                           systemImage: "point.3.connected.trianglepath.dotted")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
@@ -731,7 +759,9 @@ struct BandRow: View {
             // a waiting state, not a dead end.
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
-                Text("Reached via \(band.hops) relay\(band.hops == 1 ? "" : "s") — receiving identity over the mesh…")
+                Text(band.hops > 0
+                        ? "Reached via \(band.hops) relay\(band.hops == 1 ? "" : "s") — receiving identity over the mesh…"
+                        : "Direct link lost — waiting to hear the band again…")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
