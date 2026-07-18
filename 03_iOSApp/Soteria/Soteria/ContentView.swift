@@ -13,8 +13,31 @@ import CoreBluetooth
 // self-identifying.
 enum BuildInfo {
     static let stage   = "ALPHA"
-    static let version = "5.4.1"
-    static let date    = "2026-07-18 11:57"
+    static let version = "6.0.2"
+    static let date    = "2026-07-18 18:40"
+}
+
+/// The two surfaces of the merged app. Find = the rescuer surface (band
+/// list, SOS, localization map); Inject = the former Soteria Inject setup
+/// app, now a mode of this one. The top-left navigation title is the switch:
+/// both pages attach `AppModePicker` as their toolbar title menu, so tapping
+/// "Find" or "Inject" opens the same two-entry picker in place.
+enum AppMode: String {
+    case find   = "Find"
+    case inject = "Inject"
+}
+
+/// Shared title-menu content for the mode switch — one definition so the two
+/// pages can never drift apart.
+struct AppModePicker: View {
+    @Binding var mode: AppMode
+
+    var body: some View {
+        Picker("Mode", selection: $mode) {
+            Label("Find", systemImage: "magnifyingglass").tag(AppMode.find)
+            Label("Inject", systemImage: "syringe").tag(AppMode.inject)
+        }
+    }
 }
 
 enum BandSortOption: String, CaseIterable, Identifiable {
@@ -39,6 +62,17 @@ struct ContentView: View {
     // Survey mode (SurveyEngine.swift): phone-motion + RSSI localization.
     // Owned here so it survives list/map toggles while running.
     @StateObject private var survey = SurveyEngine()
+    // Find ↔ Inject mode. The Inject-side scanner is a SECOND CBCentralManager
+    // (see InjectScanner.swift for why the two scanners stay separate); it is
+    // created here at launch but stays radio-silent until the operator first
+    // switches into Inject mode (activate()). Owned here — not by
+    // InjectModeView — so the Inject band list and its GATT queue survive
+    // mode flips.
+    @State private var appMode: AppMode = .find
+    @StateObject private var injectScanner = InjectScanner()
+    // Inject-form drafts, keyed by peripheral id. Owned here for the same
+    // reason: a half-typed wearer form must survive a peek at the Find list.
+    @State private var injectDrafts: [UUID: IdentityDraft] = [:]
     // Collapsed by default: unreachable rows are frozen history and must not
     // push live SOS rows off the operator's screen.
     @State private var showUnreachable = false
@@ -101,9 +135,71 @@ struct ContentView: View {
     private var hasSOSBand: Bool { scanner.bands.contains(where: \.isEmergency) }
 
     var body: some View {
+        Group {
+            switch appMode {
+            case .find:
+                findBody
+            case .inject:
+                InjectModeView(scanner: injectScanner,
+                               mode: $appMode,
+                               drafts: $injectDrafts)
+            }
+        }
+        .onChange(of: appMode) { _, newMode in
+            guard newMode == .inject else { return }
+            // First entry starts the Inject-side scanner; afterwards a no-op.
+            injectScanner.activate()
+            // The survey deliberately keeps RUNNING through a mode flip —
+            // same contract as switching from the map to the list within
+            // Find mode. Ending it here would force the compass re-anchor
+            // cycle (or worse, a resume-reset near steel) on every casual
+            // Inject peek. The handlers below guard it while Inject shows.
+        }
+        // These two lifecycle guards live on the root Group, NOT inside
+        // findBody: the survey now runs headless while Inject mode is
+        // showing, so backgrounding or losing the last SOS band must still
+        // freeze it from either mode. They fire in both modes only because
+        // ContentView itself observes the Find scanner (@StateObject) — do
+        // not move that observation into a child view without re-homing
+        // these handlers.
+        .onChange(of: hasSOSBand) { _, available in
+            guard !available else { return }
+            withAnimation { viewMode = .list }
+            survey.end()
+        }
+        .onChange(of: scenePhase) { _, phase in
+            // ARKit may resume with a different arbitrary world origin.
+            // Freeze before leaving the foreground so samples from two
+            // incompatible coordinate frames are never mixed. `.inactive`
+            // also covers permission/system overlays; the coordinate frame
+            // is still alive there. Coming BACK to the foreground with the
+            // map selected resumes the frozen survey — start() keeps the
+            // evidence and re-anchors the new AR frame to it via the
+            // compass (headless if Inject mode is frontmost; the map picks
+            // it up live on return to Find).
+            if phase == .background {
+                survey.end()
+                injectScanner.pauseForBackground()
+            } else if phase == .active {
+                // Lift the Inject scan's background pause and re-arm it
+                // (no-op if never activated or still scanning).
+                injectScanner.resumeFromForeground()
+                if viewMode == .map, hasSOSBand, survey.phase == .ended {
+                    survey.start(scanner: scanner)
+                }
+            }
+        }
+    }
+
+    /// Find mode — the original Soteria rescuer surface. Its large title
+    /// doubles as the mode switch via the toolbar title menu.
+    private var findBody: some View {
         NavigationStack {
             contentWithViewSwitch
                 .navigationTitle("Find")
+                .toolbarTitleMenu {
+                    AppModePicker(mode: $appMode)
+                }
                 .toolbar {
                     ToolbarItem(placement: .topBarLeading) {
                         // One share entry point for the people report and the
@@ -193,30 +289,13 @@ struct ContentView: View {
                 .safeAreaInset(edge: .bottom, spacing: 0) {
                     VStack(spacing: 0) {
                         if isExporting { exportStatusBar }
-                        buildFooter
+                        SoteriaBuildFooter()
                     }
                 }
-                .onChange(of: hasSOSBand) { _, available in
-                    guard !available else { return }
-                    withAnimation { viewMode = .list }
-                    survey.end()
-                }
-                .onChange(of: scenePhase) { _, phase in
-                    // ARKit may resume with a different arbitrary world
-                    // origin. Freeze before leaving the foreground so samples
-                    // from two incompatible coordinate frames are never mixed.
-                    // `.inactive` also covers permission/system overlays; the
-                    // coordinate frame is still alive there. Coming BACK to
-                    // the foreground on the map resumes the frozen survey —
-                    // start() keeps the evidence and re-anchors the new AR
-                    // frame to it via the compass.
-                    if phase == .background {
-                        survey.end()
-                    } else if phase == .active, viewMode == .map, hasSOSBand,
-                              survey.phase == .ended {
-                        survey.start(scanner: scanner)
-                    }
-                }
+                // (The survey's scenePhase/hasSOSBand lifecycle guards live
+                // on the root Group in `body` — they must keep firing while
+                // Inject mode is showing, which findBody-local modifiers
+                // cannot do.)
         }
     }
 
@@ -299,25 +378,6 @@ struct ContentView: View {
         .background(.bar)
         .overlay(alignment: .top) { Divider() }
         .transition(.move(edge: .bottom).combined(with: .opacity))
-    }
-
-    private var buildFooter: some View {
-        HStack(spacing: 8) {
-            Text(BuildInfo.stage)
-                .font(.caption2.weight(.bold))
-                .foregroundStyle(SoteriaDesign.normal)
-            Text("v\(BuildInfo.version)")
-                .font(.caption2.monospacedDigit())
-                .foregroundStyle(.secondary)
-            Spacer()
-            Text(BuildInfo.date)
-                .font(.caption2.monospacedDigit())
-                .foregroundStyle(.secondary)
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 6)
-        .frame(maxWidth: .infinity)
-        .background(.bar)
     }
 
     private var sortMenu: some View {
@@ -667,8 +727,8 @@ struct BandRow: View {
                             .foregroundStyle(SoteriaDesign.emergency)
                             .accessibilityLabel("Emergency mode")
                     } else if band.advState == 2 {
-                        // INJECT: the band is being configured by the
-                        // Soteria Inject right now — not asleep.
+                        // INJECT: the band is being configured in Inject
+                        // mode right now — not asleep.
                         Text("SETUP")
                             .font(.subheadline.weight(.bold))
                             .foregroundStyle(SoteriaDesign.normal)
@@ -748,7 +808,7 @@ struct BandRow: View {
             // even try to read the GATT char, so we skip the read and show
             // an explicit "set this up first" line instead of an indefinite
             // spinner.
-            Label("No identity injected for this band. Use Soteria Inject to set up the wearer's data.",
+            Label("No identity injected for this band. Use Inject mode to set up the wearer's data.",
                   systemImage: "person.crop.circle.badge.questionmark")
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -989,18 +1049,7 @@ struct BandRow: View {
     }
 }
 
-private struct BlinkingDots: View {
-    @State private var faded = false
-    var body: some View {
-        Text("...")
-            .opacity(faded ? 0.25 : 1.0)
-            .onAppear {
-                withAnimation(.easeInOut(duration: 0.6).repeatForever(autoreverses: true)) {
-                    faded = true
-                }
-            }
-    }
-}
+// BlinkingDots lives in SoteriaDesign.swift — shared with the Inject rows.
 
 #Preview {
     ContentView()

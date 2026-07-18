@@ -59,3 +59,42 @@ struct SoteriaBackdrop: View {
         .ignoresSafeArea()
     }
 }
+
+/// Blinking "…" under a row's signal icon while a band is reachable but has
+/// gone quiet ("lost"). Shared by the Find and Inject band rows.
+struct BlinkingDots: View {
+    @State private var faded = false
+    var body: some View {
+        Text("...")
+            .opacity(faded ? 0.25 : 1.0)
+            .onAppear {
+                withAnimation(.easeInOut(duration: 0.6).repeatForever(autoreverses: true)) {
+                    faded = true
+                }
+            }
+    }
+}
+
+/// Self-identifying build footer pinned under every page (reads BuildInfo in
+/// ContentView.swift). Both the Find and Inject pages show the same one —
+/// since the apps merged there is a single version for the whole binary.
+struct SoteriaBuildFooter: View {
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(BuildInfo.stage)
+                .font(.caption2.weight(.bold))
+                .foregroundStyle(SoteriaDesign.normal)
+            Text("v\(BuildInfo.version)")
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.secondary)
+            Spacer()
+            Text(BuildInfo.date)
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity)
+        .background(.bar)
+    }
+}

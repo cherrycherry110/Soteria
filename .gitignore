@@ -23,8 +23,6 @@
 *.xcuserstate
 /03_iOSApp/**/DerivedData/
 /03_iOSApp/**/build/
-/04_SoteriaInject/**/DerivedData/
-/04_SoteriaInject/**/build/
 
 # --- Machine-local Claude Code settings ---
 .claude/settings.local.json

@@ -1,9 +1,14 @@
 //
-//  ContentView.swift
-//  SoteriaInject
+//  InjectView.swift
+//  Soteria — Inject mode
 //
-//  Setup-side companion to Soteria. Same look. Tapping a band expands it
-//  into a form (First Name / Last Name / Birthday / Gender) plus state-aware
+//  The former Soteria Inject app's main screen, absorbed into Soteria. The
+//  top-left title is the mode switch: tapping "Inject" opens the same
+//  Find/Inject picker that Find mode's title offers, so the operator flips
+//  between the rescue surface and this setup surface in place.
+//
+//  Same look as the Find list. Tapping a band expands it into a form
+//  (First Name / Last Name / Birthday / Gender / Social No.) plus state-aware
 //  buttons:
 //
 //    STANDBY: form hidden behind a "Start Injection" wake action — STANDBY's
@@ -15,18 +20,14 @@
 //  After a successful write while in INJECT the band auto-returns to STANDBY;
 //  the UI flips back to the "Start Injection" CTA via the band's next adv.
 //
+//  State ownership: the InjectScanner and the drafts dictionary live in
+//  ContentView (they must survive Find↔Inject mode flips — a half-typed
+//  wearer form must not vanish because the operator peeked at the Find list).
+//  Expansion/collapse state is cosmetic and intentionally stays local.
+//
 
 import SwiftUI
 import CoreBluetooth
-
-// Bump these by hand any time the app source is edited. The footer at the
-// bottom of the main screen reads from here so the running build is always
-// self-identifying.
-enum BuildInfo {
-    static let stage   = "ALPHA"
-    static let version = "2.1"
-    static let date    = "2026-07-15 22:41"
-}
 
 struct IdentityDraft: Equatable {
     var firstName: String = ""
@@ -55,7 +56,7 @@ struct IdentityDraft: Equatable {
     static let maxPayloadBytes = 96
 
     /// `|` is the wire delimiter — it must never appear inside a field, or
-    /// every later field shifts and Soteria's parser fails on the age,
+    /// every later field shifts and the Find-side parser fails on the age,
     /// leaving the rescuer staring at "Loading personal data…" forever.
     private static func sanitized(_ s: String) -> String {
         s.replacingOccurrences(of: "|", with: " ")
@@ -65,16 +66,16 @@ struct IdentityDraft: Equatable {
     /// Pipe-delimited wire format:
     /// `"<First> <Last>|<Age>|<Gender>|<YYYY-MM-DD>|<SSN>"`.
     /// The birthday is the 4th field and the social-security number an optional
-    /// 5th (omitted entirely when blank); Soteria reads each when present and
-    /// falls back to the shorter shapes for identities from older builds.
+    /// 5th (omitted entirely when blank); the Find side reads each when present
+    /// and falls back to the shorter shapes for identities from older builds.
     ///
     /// The wire date must be locale/timezone-independent: always Gregorian
     /// (a phone set to e.g. the Buddhist calendar must not bake year 2569
     /// into the band) and always the calendar day the user actually picked
     /// (formatting the picker's local-time Date in UTC shifts it ±1 day at
     /// many offsets). So we take the local Gregorian Y-M-D components and
-    /// write those digits directly. Soteria decodes at UTC midnight and
-    /// also displays in UTC, so the day round-trips exactly.
+    /// write those digits directly. The Find-side parser decodes at UTC
+    /// midnight and also displays in UTC, so the day round-trips exactly.
     /// Cached Gregorian calendar: Calendar creation goes through ICU and is
     /// measurably expensive, and payload() runs on every keystroke via
     /// isValid. Timezone is captured once at first use — a device timezone
@@ -113,29 +114,31 @@ struct IdentityDraft: Equatable {
     var isValid: Bool { payload() != nil }
 }
 
-struct ContentView: View {
-    @StateObject private var scanner = BLEScanner()
+struct InjectModeView: View {
+    @ObservedObject var scanner: InjectScanner
+    @Binding var mode: AppMode
+    @Binding var drafts: [UUID: IdentityDraft]
     @State private var showInjected = false   // collapsed by default — these
                                               //   bands are "done"
     @State private var expandedBands: Set<UUID> = []
-    @State private var drafts: [UUID: IdentityDraft] = [:]
     @State private var clearConfirmationBandID: UUID?
     @State private var resetConfirmationBandID: UUID?
 
-    // Soteria Inject is a setup tool, not a tracker — a band that drifts out
-    // of range mid-setup just disappears. Unlike Soteria, there's no value in
-    // surfacing "last seen 4 m ago" for a band the user can't act on anyway.
+    // Inject mode is a setup tool, not a tracker — a band that drifts out
+    // of range mid-setup just disappears. Unlike the Find list, there's no
+    // value in surfacing "last seen 4 m ago" for a band the user can't act on
+    // anyway.
     // Open: reachable, no identity in NVS — the bands the user came here to
     // configure. Always visible.
-    private var sosBands: [DiscoveredBand] {
+    private var sosBands: [InjectBand] {
         scanner.bands.filter { $0.isReachable && $0.state == .active }
     }
-    private var openBands: [DiscoveredBand] {
+    private var openBands: [InjectBand] {
         scanner.bands.filter { $0.isReachable && $0.state != .active && !$0.hasIdentity }
     }
     // Injected: reachable, identity already stored. Pushed into a collapsed
     // section so a long list of done bands doesn't crowd the open ones.
-    private var injectedBands: [DiscoveredBand] {
+    private var injectedBands: [InjectBand] {
         scanner.bands.filter { $0.isReachable && $0.state != .active && $0.hasIdentity }
     }
 
@@ -143,10 +146,14 @@ struct ContentView: View {
         NavigationStack {
             content
                 .navigationTitle("Inject")
+                .toolbarTitleMenu {
+                    AppModePicker(mode: $mode)
+                }
                 .toolbar {
                     ToolbarItem(placement: .topBarTrailing) {
                         // Morphs open from the toolbar bubble (same treatment as
-                        // Soteria's share/SOS controls) instead of a modal alert.
+                        // the Find page's share/SOS controls) instead of a modal
+                        // alert.
                         Menu {
                             Section("Clear all bands and restart the scan? Draft form data is kept.") {
                                 Button(role: .destructive) {
@@ -199,27 +206,8 @@ struct ContentView: View {
                 } message: { band in
                     Text("This is the second confirmation. \(band.name) will leave SOS mode and its saved SOS state will be cleared.")
                 }
-                .safeAreaInset(edge: .bottom, spacing: 0) { buildFooter }
+                .safeAreaInset(edge: .bottom, spacing: 0) { SoteriaBuildFooter() }
         }
-    }
-
-    private var buildFooter: some View {
-        HStack(spacing: 8) {
-            Text(BuildInfo.stage)
-                .font(.caption2.weight(.bold))
-                .foregroundStyle(SoteriaDesign.normal)
-            Text("v\(BuildInfo.version)")
-                .font(.caption2.monospacedDigit())
-                .foregroundStyle(.secondary)
-            Spacer()
-            Text(BuildInfo.date)
-                .font(.caption2.monospacedDigit())
-                .foregroundStyle(.secondary)
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 6)
-        .frame(maxWidth: .infinity)
-        .background(.bar)
     }
 
     @ViewBuilder
@@ -305,8 +293,8 @@ struct ContentView: View {
         .padding(.top, 6)
     }
 
-    private func bandRow(for band: DiscoveredBand) -> some View {
-        BandRow(
+    private func bandRow(for band: InjectBand) -> some View {
+        InjectBandRow(
             band: band,
             isExpanded: expandedBands.contains(band.id),
             draft: bindingForDraft(band.id),
@@ -348,7 +336,7 @@ struct ContentView: View {
         }
     }
 
-    private func inject(band: DiscoveredBand) {
+    private func inject(band: InjectBand) {
         let draft = drafts[band.id] ?? IdentityDraft()
         guard let payload = draft.payload() else { return }
         scanner.inject(band: band, payload: payload)
@@ -391,7 +379,7 @@ struct ContentView: View {
     private var stateDescription: String {
         switch scanner.state {
         case .poweredOff:   return "Turn Bluetooth on in Control Center to scan for bands."
-        case .unauthorized: return "Enable Bluetooth access for Soteria Inject in Settings."
+        case .unauthorized: return "Enable Bluetooth access for Soteria in Settings."
         default:            return ""
         }
     }
@@ -405,8 +393,8 @@ struct ContentView: View {
 // keystroke into any row's form. The callbacks are excluded from == on
 // purpose — they only capture band ids and live scanner/state references, so
 // a retained older closure behaves identically.
-private struct BandRow: View, Equatable {
-    let band: DiscoveredBand
+private struct InjectBandRow: View, Equatable {
+    let band: InjectBand
     let isExpanded: Bool
     @Binding var draft: IdentityDraft
     let injectionStatus: InjectionStatus
@@ -418,7 +406,7 @@ private struct BandRow: View, Equatable {
     let onClear: () -> Void
     let onResetSOS: () -> Void
 
-    static func == (lhs: BandRow, rhs: BandRow) -> Bool {
+    static func == (lhs: InjectBandRow, rhs: InjectBandRow) -> Bool {
         lhs.band.isDisplayEquivalent(to: rhs.band)
             && lhs.isExpanded == rhs.isExpanded
             && lhs.injectionStatus == rhs.injectionStatus
@@ -443,13 +431,13 @@ private struct BandRow: View, Equatable {
         // chevron used to carry its own .animation(value:) modifier — which
         // also animated its POSITION, so it slid to its new frame while the
         // rest of the row snapped instantly (the "jumping pointer"). Same fix
-        // as Soteria's BandRow.
+        // as the Find page's BandRow.
         .onTapGesture {
             withAnimation(.easeInOut(duration: 0.2)) { onTap() }
         }
     }
 
-    // MARK: header (matches Soteria's layout, plus an INJECT badge)
+    // MARK: header (matches the Find page's layout, plus an INJECT badge)
 
     private var mainRow: some View {
         HStack(spacing: 12) {
@@ -671,7 +659,7 @@ private struct BandRow: View, Equatable {
             // rescue is in progress — both the firmware (id_access_cb returns
             // WRITE_NOT_PERMITTED in ACTIVE) and this UI enforce that. No
             // identity form. RST is the one allowed action and requires the
-            // second confirmation owned by ContentView.
+            // second confirmation owned by InjectModeView.
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
                     Image(systemName: "lock.fill")
@@ -829,19 +817,15 @@ private struct BandRow: View, Equatable {
         }
     }
 
-    // MARK: signal / battery helpers (matches Soteria)
+    // MARK: signal / battery helpers (matches the Find page)
 
-    // The bars mapping lives on DiscoveredBand so the scanner's
+    // The bars mapping lives on InjectBand so the scanner's
     // display-equivalence check and this row can never disagree.
     private var signalBars: Int { band.signalBars }
 
     private var signalColor: Color {
         if !band.isReachable || band.isLost { return SoteriaDesign.unavailable }
-        switch signalBars {
-        case ...3: return .red
-        case ...6: return .orange
-        default:   return .green
-        }
+        return SignalScale.color(bars: signalBars)
     }
 
     private var signalTextColor: Color {
@@ -927,19 +911,8 @@ private struct BandRow: View, Equatable {
     }
 }
 
-private struct BlinkingDots: View {
-    @State private var faded = false
-    var body: some View {
-        Text("...")
-            .opacity(faded ? 0.25 : 1.0)
-            .onAppear {
-                withAnimation(.easeInOut(duration: 0.6).repeatForever(autoreverses: true)) {
-                    faded = true
-                }
-            }
-    }
-}
-
 #Preview {
-    ContentView()
+    InjectModeView(scanner: InjectScanner(),
+                   mode: .constant(.inject),
+                   drafts: .constant([:]))
 }
