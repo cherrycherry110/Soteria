@@ -13,8 +13,8 @@ import CoreBluetooth
 // self-identifying.
 enum BuildInfo {
     static let stage   = "ALPHA"
-    static let version = "5.3"
-    static let date    = "2026-07-17 14:05"
+    static let version = "5.3.1"
+    static let date    = "2026-07-18 10:46"
 }
 
 enum BandSortOption: String, CaseIterable, Identifiable {

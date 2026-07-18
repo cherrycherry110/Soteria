@@ -532,7 +532,11 @@ iOS delivers one packet per peripheral and byte changes stop arriving).
   filtered calibration, so this tracks the smooth compass needle) — the Apple/Google-Maps
   approach. The raw ARKit camera-forward heading (`phoneHeading`) was the old rotation source but
   jittered and stopped updating when the phone tilted toward the ground, making heading-up lurch;
-  it now only fills in until the compass first reports. `SurveyMapMotion` interpolates position,
+  it now only fills in until the compass first reports. The north calibration ingests a compass
+  sample ONLY while the AR heading is fresh (≤0.5 s) and tracking is normal (v5.3.1): held flat,
+  `phoneHeading` freezes, and pairing it with a live compass dragged north along by the turn —
+  the map pivoted then SNAPPED BACK against the compass on any static in-place rotation.
+  `SurveyMapMotion` interpolates position,
   heading, map rotation, and auto-fit on a 60 Hz animation timeline — critically-damped SPRINGS
   since v5.3 (velocity carries across the stepped pose publishes; the old exponential lag pulsed),
   plus per-band display blending of victim bubbles/ellipses (≥3 m jumps and first placements still
