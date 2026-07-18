@@ -10,6 +10,7 @@
 //
 
 import SwiftUI
+import UIKit
 
 private enum SurveyMapStyle {
     static let nodeRadius: CGFloat = 18       // smaller than the retired 26 pt mesh nodes
@@ -166,6 +167,91 @@ private final class SurveyMapMotion {
     }
 }
 
+/// The map's single UIKit gesture surface — a transparent view owning pan
+/// (1–2 fingers), pinch, tap-select and double-tap-reset TOGETHER. SwiftUI's
+/// exclusive Drag/Magnification gestures cannot reproduce map-app dynamics:
+/// pinch and pan must recognize SIMULTANEOUSLY (two fingers zoom and scroll
+/// at once), SwiftUI's Drag is pinned to the FIRST touch (a symmetric pinch
+/// would drag the map sideways with it), and only UIPanGestureRecognizer
+/// compensates its translation when the touch count changes, so lifting one
+/// finger mid-pinch hands off to one-finger panning without a jump. Deltas
+/// only: translation/scale are consumed and reset on every callback, so
+/// nothing accumulates at gesture boundaries (the project rule).
+private struct MapGestureSurface: UIViewRepresentable {
+    var onPan: (CGSize) -> Void             // incremental screen-point delta
+    var onPinch: (CGFloat, CGPoint) -> Void // incremental factor + local centroid
+    var onTap: (CGPoint) -> Void
+    var onDoubleTap: () -> Void
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.backgroundColor = .clear
+        let pan = UIPanGestureRecognizer(target: context.coordinator,
+                                         action: #selector(Coordinator.pan(_:)))
+        pan.minimumNumberOfTouches = 1
+        pan.maximumNumberOfTouches = 2
+        pan.delegate = context.coordinator
+        let pinch = UIPinchGestureRecognizer(target: context.coordinator,
+                                             action: #selector(Coordinator.pinch(_:)))
+        pinch.delegate = context.coordinator
+        let doubleTap = UITapGestureRecognizer(target: context.coordinator,
+                                               action: #selector(Coordinator.doubleTap(_:)))
+        doubleTap.numberOfTapsRequired = 2
+        let tap = UITapGestureRecognizer(target: context.coordinator,
+                                         action: #selector(Coordinator.tap(_:)))
+        // Same select-vs-reset arbitration the SwiftUI tap pair had: a lone
+        // tap waits until a double-tap can no longer happen.
+        tap.require(toFail: doubleTap)
+        view.addGestureRecognizer(pan)
+        view.addGestureRecognizer(pinch)
+        view.addGestureRecognizer(doubleTap)
+        view.addGestureRecognizer(tap)
+        return view
+    }
+
+    func updateUIView(_ view: UIView, context: Context) {
+        context.coordinator.parent = self   // keep the closures current
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    @MainActor
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var parent: MapGestureSurface
+        init(_ parent: MapGestureSurface) { self.parent = parent }
+
+        // Pan + pinch running together IS the Maps feel. Letting the taps be
+        // nominally simultaneous too is harmless — any real finger movement
+        // fails them on its own.
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer
+        ) -> Bool { true }
+
+        @objc func pan(_ recognizer: UIPanGestureRecognizer) {
+            guard recognizer.state == .changed, let view = recognizer.view else { return }
+            let t = recognizer.translation(in: view)
+            parent.onPan(CGSize(width: t.x, height: t.y))
+            recognizer.setTranslation(.zero, in: view)
+        }
+
+        @objc func pinch(_ recognizer: UIPinchGestureRecognizer) {
+            guard recognizer.state == .changed, let view = recognizer.view else { return }
+            parent.onPinch(recognizer.scale, recognizer.location(in: view))
+            recognizer.scale = 1
+        }
+
+        @objc func tap(_ recognizer: UITapGestureRecognizer) {
+            guard let view = recognizer.view else { return }
+            parent.onTap(recognizer.location(in: view))
+        }
+
+        @objc func doubleTap(_ recognizer: UITapGestureRecognizer) {
+            parent.onDoubleTap()
+        }
+    }
+}
+
 struct SurveyMapView: View {
     @ObservedObject var scanner: BLEScanner
     @ObservedObject var survey: SurveyEngine
@@ -178,9 +264,8 @@ struct SurveyMapView: View {
     @State private var motion = SurveyMapMotion()
     @State private var zoom: CGFloat = 1
     @State private var pan: CGSize = .zero
-    @State private var lastDrag: CGSize?
-    @State private var lastPinch: CGFloat?
-    @State private var pinchActive = false
+    @State private var cameraFlash = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var selectedID: String?
     @State private var cardExpanded = true
     @State private var notLocalizedExpanded: Set<String> = []
@@ -367,41 +452,40 @@ struct SurveyMapView: View {
                 }
             }
             .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 12)
-                    .onChanged { value in
-                        defer { lastDrag = value.translation }
-                        guard let last = lastDrag else { viewport.locked = true; return }
-                        guard !pinchActive else { return }
-                        pan.width += value.translation.width - last.width
-                        pan.height += value.translation.height - last.height
-                    }
-                    .onEnded { _ in lastDrag = nil }
-            )
-            .simultaneousGesture(
-                MagnificationGesture()
-                    .onChanged { value in
-                        pinchActive = true
+            // Map-app gesture dynamics live on a UIKit surface (see
+            // MapGestureSurface): pinch and pan run SIMULTANEOUSLY — two
+            // fingers zoom and scroll at once, and lifting one finger hands
+            // off to a plain one-finger pan without a jump. SwiftUI's
+            // exclusive Drag + Magnification pair could not do either.
+            .overlay {
+                MapGestureSurface(
+                    onPan: { delta in
                         viewport.locked = true
-                        let previous = lastPinch ?? 1
-                        lastPinch = value
-                        let target = min(max(zoom * (value / previous), 0.2), 8)
+                        pan.width += delta.width
+                        pan.height += delta.height
+                    },
+                    onPinch: { scale, center in
+                        viewport.locked = true
+                        let target = min(max(zoom * scale, 0.2), 8)
                         let factor = target / zoom
                         zoom = target
-                        pan.width *= factor
-                        pan.height *= factor
-                    }
-                    .onEnded { _ in
-                        lastPinch = nil
-                        pinchActive = false
-                    }
-            )
-            .onTapGesture(count: 2) { resetViewport() }
-            .onTapGesture { location in
-                let hit = hitTest(location)
-                if hit != selectedID { cardExpanded = true }
-                if hit != nil { showNotLocalized = false }
-                withAnimation(.easeInOut(duration: 0.15)) { selectedID = hit }
+                        // Anchor the zoom under the fingers, not the screen
+                        // midpoint: the centroid's offset from the
+                        // untranslated center scales by `factor`, the
+                        // remainder becomes pan.
+                        let cx = viewport.size.width / 2
+                        let cy = viewport.size.height / 2
+                        pan.width = (center.x - cx) * (1 - factor) + pan.width * factor
+                        pan.height = (center.y - cy) * (1 - factor) + pan.height * factor
+                    },
+                    onTap: { location in
+                        let hit = hitTest(location)
+                        if hit != selectedID { cardExpanded = true }
+                        if hit != nil { showNotLocalized = false }
+                        withAnimation(.easeInOut(duration: 0.15)) { selectedID = hit }
+                    },
+                    onDoubleTap: { resetViewport() }
+                )
             }
         }
     }
@@ -413,8 +497,6 @@ struct SurveyMapView: View {
         }
         viewport.locked = false
         viewport.hasFit = false
-        lastDrag = nil
-        lastPinch = nil
     }
 
     private func hitTest(_ screen: CGPoint) -> String? {
@@ -660,6 +742,31 @@ struct SurveyMapView: View {
                     .padding(.vertical, 5)
                     .glassEffect(.regular, in: Capsule())
                 Spacer()
+            }
+            // Covered-camera warning: same glass capsule as the hint bubble
+            // below, but red and flashing — pose tracking is degrading to
+            // gyro-only dead reckoning every second the camera stays dark.
+            if survey.phase == .running, survey.cameraObscured {
+                Label("Camera covered — uncover it so tracking keeps working",
+                      systemImage: "camera.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .glassEffect(
+                        .regular.tint(SoteriaDesign.emergency
+                            .opacity(reduceMotion ? 0.85 : (cameraFlash ? 0.95 : 0.5))),
+                        in: Capsule())
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .onAppear {
+                        guard !reduceMotion else { return }
+                        cameraFlash = false
+                        withAnimation(.easeInOut(duration: 0.55)
+                            .repeatForever(autoreverses: true)) {
+                            cameraFlash = true
+                        }
+                    }
+                    .onDisappear { cameraFlash = false }
             }
             if let hint = survey.statusHint {
                 Text(hint)

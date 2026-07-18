@@ -521,8 +521,18 @@ iOS delivers one packet per peripheral and byte changes stop arriving).
   re-promotes only if the recent-only estimate independently re-passes the gate; an AR frame
   break may also revoke coordinates.
 - SOS labels use compact names (`Arthur Reich` → `A. Reich`); tapping shows the shared `BandRow`;
-  non-SOS is ID-only. Gestures are incremental (only deltas — nothing resets at gesture
-  boundaries); viewport state is the non-observable `SurveyViewport`.
+  non-SOS is ID-only. Gestures live on a UIKit `MapGestureSurface` (v5.4): pan (1–2 fingers) and
+  pinch recognize SIMULTANEOUSLY (Maps dynamics — two fingers zoom and scroll at once; lifting one
+  finger keeps panning jump-free, UIPan compensates for touch-count changes), pinch zoom anchors
+  under the fingers, tap selects, double-tap resets. SwiftUI's exclusive Drag+Magnification pair
+  could do none of that (Drag pins to the FIRST touch) — don't regress to it. Gestures stay
+  incremental (only deltas — nothing accumulates at gesture boundaries); viewport state is the
+  non-observable `SurveyViewport`.
+- `SurveyEngine.cameraObscured` — ARKit reporting `insufficientFeatures` for ≥1 s in AR mode
+  (≈ physically covered camera; cleared instantly on recovery) — drives a flashing red glass
+  capsule in the map status bar prompting to uncover the camera. While covered, the pose is
+  IMU-only dead reckoning (position freezes/creeps, heading stays gyro-true via v5.3.2); BLE
+  scanning/sampling is unaffected; GPS remains display/report-only, never victim geometry.
 - The red compass control is a real button: it toggles **north-up** and **heading-up**. Map points,
   inverse hit-testing, grid, uncertainty ellipses, and the north arrow share the same rotation.
   `SurveyEngine` uses Core Location's internal compass as the north authority (and directly for

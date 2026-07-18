@@ -65,6 +65,13 @@ final class SurveyEngine: NSObject, ObservableObject {
 
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var poseQuality: PoseQuality = .none
+    // ARKit has reported "insufficient features" continuously for over a
+    // second — in AR mode that almost always means the camera is physically
+    // covered (palm, pocket, face-down on a table). Position tracking is
+    // then IMU-only dead reckoning and degrades fast; the map shows a
+    // flashing prompt to uncover the camera. BLE scanning is unaffected.
+    @Published private(set) var cameraObscured = false
+    private var cameraBlockedSince: Date?
     @Published private(set) var phonePosition = CGPoint.zero      // meters, survey frame
     /// Device azimuth in the survey frame (radians, math convention), from
     /// ARKit: camera-forward while the phone is raised, blended into the
@@ -459,6 +466,8 @@ final class SurveyEngine: NSObject, ObservableObject {
 
     private func resetData() {
         poseQuality = .none
+        cameraObscured = false
+        cameraBlockedSince = nil
         phonePosition = .zero
         phoneHeading = nil
         phoneHeadingAt = nil
@@ -522,6 +531,8 @@ final class SurveyEngine: NSObject, ObservableObject {
             // not yet usable — keep the operator on the "limited" banner.
             setPoseQuality(awaitingAnchor ? .arLimited : .arGood)
             poseValid = !awaitingAnchor
+            cameraBlockedSince = nil
+            if cameraObscured { cameraObscured = false }
         case .limited(let reason):
             // Keep using the pose — ARKit still outputs its best estimate —
             // but tell the operator the confidence dropped. Exception:
@@ -531,9 +542,26 @@ final class SurveyEngine: NSObject, ObservableObject {
             // sees the snap when it comes).
             setPoseQuality(.arLimited)
             poseValid = reason != .relocalizing && !awaitingAnchor
+            // Sustained "insufficient features" = covered camera in practice.
+            // The 1 s dwell keeps a sweep past a dark corner or blank wall
+            // from flashing the prompt; recovery clears it immediately.
+            if reason == .insufficientFeatures {
+                if let since = cameraBlockedSince {
+                    if !cameraObscured, Date().timeIntervalSince(since) > 1.0 {
+                        cameraObscured = true
+                    }
+                } else {
+                    cameraBlockedSince = Date()
+                }
+            } else {
+                cameraBlockedSince = nil
+                if cameraObscured { cameraObscured = false }
+            }
         case .notAvailable:
             setPoseQuality(.arLimited)
             poseValid = false
+            cameraBlockedSince = nil
+            if cameraObscured { cameraObscured = false }
             return
         }
         let t = frame.camera.transform
@@ -635,6 +663,10 @@ final class SurveyEngine: NSObject, ObservableObject {
 
     private func startPedometer() {
         mode = .pedometer
+        // No camera in this mode — a stale covered-camera prompt would be
+        // telling the operator to fix a sensor that is no longer in use.
+        cameraObscured = false
+        cameraBlockedSince = nil
         // A resumed survey needs no AR frame anchor in this mode: pedometer
         // steps are rotated through the preserved northAngle and continue
         // from the restored phonePosition — absolute in the old frame by
@@ -1120,32 +1152,14 @@ final class SurveyEngine: NSObject, ObservableObject {
 
     // MARK: Session persistence
 
-    private static let sessionFile = "survey.json"
+    // Referenced inside the save queue's Sendable closures — must not
+    // inherit the class's MainActor isolation (Swift 6 error otherwise).
+    private nonisolated static let sessionFile = "survey.json"
 
-    /// Codable mirror of everything a resumed survey needs. Deliberately NOT
-    /// persisted: poseHistory (a restored history would trip the frame-jump
-    /// detector against the new session's poses), per-band EMA/trend state
-    /// (rebuilds within seconds), and the streak/hint machinery (describes
-    /// moments, not state).
-    private struct SurveySnapshot: Codable {
-        struct GPSFix: Codable {
-            var lat: Double
-            var lon: Double
-            var hAcc: Double
-            var at: Date
-        }
-        var phonePosition: CGPoint
-        var northAngle: CGFloat?
-        var originGPS: GPSFix?
-        var trail: [CGPoint]
-        var samples: [String: [LocatorSample]]
-        var estimates: [String: BandLocationEstimate]
-        var localizedIDs: [String]
-        var peakOnTrail: [String: CGPoint]
-        var peakEMA: [String: CGFloat]
-        var lastSamplePos: [String: CGPoint]
-        var firstSampleAt: [String: Date]
-    }
+    // SurveySnapshot (the Codable mirror of a resumable survey) lives at
+    // FILE scope after the class: nested here, its synthesized Codable
+    // conformance would be MainActor-isolated, and the save queue below
+    // encodes/decodes it off the main actor by design.
 
     /// Single definition of "there is a survey worth keeping" — start()'s
     /// resume check and the save guard must never disagree, or a survey that
@@ -1435,4 +1449,31 @@ extension SurveyEngine: CLLocationManagerDelegate {
             }
         }
     }
+}
+
+/// Codable mirror of everything a resumed survey needs. Deliberately NOT
+/// persisted: poseHistory (a restored history would trip the frame-jump
+/// detector against the new session's poses), per-band EMA/trend state
+/// (rebuilds within seconds), and the streak/hint machinery (describes
+/// moments, not state). At FILE scope, not nested in SurveyEngine: nesting
+/// would hand the synthesized Codable conformance the class's MainActor
+/// isolation, and the save queue encodes/decodes off the main actor.
+private struct SurveySnapshot: Codable {
+    struct GPSFix: Codable {
+        var lat: Double
+        var lon: Double
+        var hAcc: Double
+        var at: Date
+    }
+    var phonePosition: CGPoint
+    var northAngle: CGFloat?
+    var originGPS: GPSFix?
+    var trail: [CGPoint]
+    var samples: [String: [LocatorSample]]
+    var estimates: [String: BandLocationEstimate]
+    var localizedIDs: [String]
+    var peakOnTrail: [String: CGPoint]
+    var peakEMA: [String: CGFloat]
+    var lastSamplePos: [String: CGPoint]
+    var firstSampleAt: [String: Date]
 }

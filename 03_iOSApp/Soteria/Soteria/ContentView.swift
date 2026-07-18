@@ -13,8 +13,8 @@ import CoreBluetooth
 // self-identifying.
 enum BuildInfo {
     static let stage   = "ALPHA"
-    static let version = "5.3.2"
-    static let date    = "2026-07-18 11:28"
+    static let version = "5.4"
+    static let date    = "2026-07-18 11:47"
 }
 
 enum BandSortOption: String, CaseIterable, Identifiable {
@@ -719,7 +719,7 @@ struct BandRow: View {
             VStack(alignment: .leading, spacing: 4) {
                 Label(identity.name, systemImage: "person.fill")
                     .font(.subheadline.weight(.medium))
-                (Text("ID").bold() + Text(" \(serialNumber)"))
+                Text("\(Text("ID").bold()) \(serialNumber)")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
                 Text(Self.identityDetail(for: identity))
