@@ -528,11 +528,15 @@ iOS delivers one packet per peripheral and byte changes stop arriving).
   could do none of that (Drag pins to the FIRST touch) — don't regress to it. Gestures stay
   incremental (only deltas — nothing accumulates at gesture boundaries); viewport state is the
   non-observable `SurveyViewport`.
-- `SurveyEngine.cameraObscured` — ARKit reporting `insufficientFeatures` for ≥1 s in AR mode
-  (≈ physically covered camera; cleared instantly on recovery) — drives a flashing red glass
-  capsule in the map status bar prompting to uncover the camera. While covered, the pose is
-  IMU-only dead reckoning (position freezes/creeps, heading stays gyro-true via v5.3.2); BLE
-  scanning/sampling is unaffected; GPS remains display/report-only, never victim geometry.
+- The map has ONE status capsule (top-left, the pose-quality label) — the operator-hint text
+  bubble ("position ambiguous", "keep walking", …) was REMOVED in v5.4.1 by request;
+  `SurveyEngine.statusHint` still computes the guidance (its inputs stay live) but nothing
+  renders it. While `SurveyEngine.cameraObscured` is set — ARKit reporting
+  `insufficientFeatures` for ≥1 s in AR mode (≈ physically covered camera) — that same capsule
+  BECOMES a flashing red glass "Camera covered" warning, reverting the instant usable frames
+  return. While covered, the pose is IMU-only dead reckoning (position freezes/creeps, heading
+  stays gyro-true via v5.3.2); BLE scanning/sampling is unaffected; GPS remains
+  display/report-only, never victim geometry.
 - The red compass control is a real button: it toggles **north-up** and **heading-up**. Map points,
   inverse hit-testing, grid, uncertainty ellipses, and the north arrow share the same rotation.
   `SurveyEngine` uses Core Location's internal compass as the north authority (and directly for

@@ -1285,6 +1285,11 @@ final class SurveyEngine: NSObject, ObservableObject {
 
     // MARK: Operator guidance
 
+    /// One-line operator guidance. NOT RENDERED since v5.4.1 — the map's
+    /// hint bubble was removed by request; the machinery feeding this
+    /// (relocating, signalShifted, trailIsStraight, frameBrokeAt) stays
+    /// live for the map visuals and logs, and this aggregation point is
+    /// kept for whatever surface guidance moves to next.
     var statusHint: String? {
         if phase == .running && poseQuality == .none {
             return "No motion tracking available — allow camera or motion access in Settings."

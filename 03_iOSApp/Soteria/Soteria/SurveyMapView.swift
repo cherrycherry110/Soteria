@@ -731,24 +731,13 @@ struct SurveyMapView: View {
     // MARK: - Overlays
 
     private var statusBar: some View {
-        VStack(spacing: 6) {
-            HStack(spacing: 10) {
-                Label(survey.phase == .running ? survey.poseQuality.label : "Results frozen",
-                      systemImage: survey.phase == .running
-                        ? survey.poseQuality.symbol : "pause.circle")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .glassEffect(.regular, in: Capsule())
-                Spacer()
-            }
-            // Covered-camera warning: same glass capsule as the hint bubble
-            // below, but red and flashing — pose tracking is degrading to
-            // gyro-only dead reckoning every second the camera stays dark.
+        // ONE status capsule (the operator-hint text bubble was removed in
+        // v5.4.1): normally the pose-quality label; while the camera is
+        // covered it BECOMES the warning — flashing red, same glass, and it
+        // reverts the instant ARKit gets usable frames again.
+        HStack(spacing: 10) {
             if survey.phase == .running, survey.cameraObscured {
-                Label("Camera covered — uncover it so tracking keeps working",
-                      systemImage: "camera.fill")
+                Label("Camera covered", systemImage: "camera.fill")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.white)
                     .padding(.horizontal, 10)
@@ -757,7 +746,6 @@ struct SurveyMapView: View {
                         .regular.tint(SoteriaDesign.emergency
                             .opacity(reduceMotion ? 0.85 : (cameraFlash ? 0.95 : 0.5))),
                         in: Capsule())
-                    .frame(maxWidth: .infinity, alignment: .leading)
                     .onAppear {
                         guard !reduceMotion else { return }
                         cameraFlash = false
@@ -767,16 +755,17 @@ struct SurveyMapView: View {
                         }
                     }
                     .onDisappear { cameraFlash = false }
-            }
-            if let hint = survey.statusHint {
-                Text(hint)
-                    .font(.caption2)
+            } else {
+                Label(survey.phase == .running ? survey.poseQuality.label : "Results frozen",
+                      systemImage: survey.phase == .running
+                        ? survey.poseQuality.symbol : "pause.circle")
+                    .font(.caption)
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
+                    .padding(.vertical, 5)
                     .glassEffect(.regular, in: Capsule())
-                    .frame(maxWidth: .infinity, alignment: .leading)
             }
+            Spacer()
         }
         .padding(.horizontal, 12)
         .padding(.top, 6)
