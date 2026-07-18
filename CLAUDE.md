@@ -527,15 +527,21 @@ iOS delivers one packet per peripheral and byte changes stop arriving).
   inverse hit-testing, grid, uncertainty ellipses, and the north arrow share the same rotation.
   `SurveyEngine` uses Core Location's internal compass as the north authority (and directly for
   pedometer fallback) and circularly filters AR-frame north calibration. **Heading-up rotation
-  (and the phone pointer) follow the gyro-fused Core Location compass** via
-  `SurveyEngine.phoneHeadingCompass` (= `northAngle − compassBearing`; north is a near-constant
-  filtered calibration, so this tracks the smooth compass needle) — the Apple/Google-Maps
-  approach. The raw ARKit camera-forward heading (`phoneHeading`) was the old rotation source but
-  jittered and stopped updating when the phone tilted toward the ground, making heading-up lurch;
-  it now only fills in until the compass first reports. The north calibration ingests a compass
-  sample ONLY while the AR heading is fresh (≤0.5 s) and tracking is normal (v5.3.1): held flat,
-  `phoneHeading` freezes, and pairing it with a live compass dragged north along by the turn —
-  the map pivoted then SNAPPED BACK against the compass on any static in-place rotation.
+  (and the phone pointer) follow the ARKit heading `phoneHeading`** (v5.3.2); the compass-derived
+  `phoneHeadingCompass` (= `northAngle − compassBearing`) only fills in until AR reports and
+  drives the pedometer fallback. Two prior designs FAILED here — don't resurrect either: (1)
+  camera-forward-only AR heading (≤v5.2) froze when the phone tilted flat over the map (the
+  projection degenerates), so v5.3 switched rotation to the fused compass; (2) but CLHeading
+  itself RUBBER-BANDS indoors near steel — a static turn pivots it (gyro) and then it crawls
+  back toward the barely-changed distorted magnetic bearing, so the map snapped back on every
+  in-place rotation, and no app-side filtering can fix a sensor that reverts. v5.3.2 instead made
+  the AR heading valid in every pose: camera-forward blended into the device LONG axis as the
+  camera pitches down (52–72° crossfade; the axis sign is latched once from agreement with
+  camera-forward at moderate tilt, not trusted from ARKit's documented camera-space convention).
+  The north calibration ingests a compass sample ONLY while the AR heading is fresh (≤0.5 s) and
+  tracking is normal (v5.3.1) AND the bearing is moving < ~20°/s (v5.3.2 — mid-turn phi/compass
+  time skew is same-signed and dragged north into a wobble). Compass errors therefore only touch
+  the north arrow/north-up slowly; heading-up is gyro-true and self-consistent with the trail.
   `SurveyMapMotion` interpolates position,
   heading, map rotation, and auto-fit on a 60 Hz animation timeline — critically-damped SPRINGS
   since v5.3 (velocity carries across the stepped pose publishes; the old exponential lag pulsed),

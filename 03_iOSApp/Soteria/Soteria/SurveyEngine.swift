@@ -66,21 +66,30 @@ final class SurveyEngine: NSObject, ObservableObject {
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var poseQuality: PoseQuality = .none
     @Published private(set) var phonePosition = CGPoint.zero      // meters, survey frame
-    @Published private(set) var phoneHeading: CGFloat?            // radians, math convention
-    // When ARKit last produced a TRUSTED camera-forward heading (tracking
-    // normal, projection non-degenerate). The north calibration pairs the
-    // compass with `phoneHeading`; while the phone lies flat that value is
-    // frozen, and pairing a live compass with the frozen heading measures
-    // north wrong by exactly how far the phone has turned since.
+    /// Device azimuth in the survey frame (radians, math convention), from
+    /// ARKit: camera-forward while the phone is raised, blended into the
+    /// device's long axis once it pitches flat over the map (see pollARPose).
+    /// Gyro-fast and magnetics-free, this is the heading-up rotation source —
+    /// a fused-compass rotation rubber-bands indoors on every static turn
+    /// (the gyro pivots CLHeading, then it crawls back toward the distorted
+    /// magnetic bearing that barely moved).
+    @Published private(set) var phoneHeading: CGFloat?
+    // When ARKit last produced a TRUSTED heading (tracking fully normal). The
+    // north calibration pairs the compass with `phoneHeading`; a stale or
+    // limited-tracking value paired with a live compass measures north wrong
+    // by however far the phone has turned since.
     private var phoneHeadingAt: Date?
     private static let arHeadingFreshFor: TimeInterval = 0.5
-    // Map-frame heading (math convention) derived from Core Location's
-    // gyro-fused compass — the same smooth signal Apple/Google Maps rotate the
-    // map by. `phoneHeading` above is ARKit's camera-forward projection: lower
-    // latency but jittery and pitch-sensitive (it stops updating when the phone
-    // tilts toward the ground), which made heading-up rotation lurch. The map
-    // now rotates by THIS instead; the raw AR heading remains a fallback until
-    // the compass has spoken.
+    // Whether the device long axis in ARKit camera space runs toward (+1) or
+    // away from (−1) the top edge. Latched ONCE from agreement with the
+    // camera-forward azimuth at moderate tilt (both projections share an
+    // azimuth when roll ≈ 0) instead of trusting the documented convention;
+    // 0 = not yet latched (assume the documented sign).
+    private var topAxisSign: CGFloat = 0
+    // Map-frame heading (math convention) derived from the fused compass
+    // (north − bearing). Rotation fallback until ARKit produces a heading,
+    // and the pedometer mode's primary; kept consistent in AR mode so any
+    // handoff between the two sources is seamless.
     @Published private(set) var phoneHeadingCompass: CGFloat?
     @Published private(set) var trail: [CGPoint] = []             // thinned walk path
     @Published private(set) var estimates: [String: BandLocationEstimate] = [:]
@@ -130,6 +139,9 @@ final class SurveyEngine: NSObject, ObservableObject {
     private var poseValid = false
     private var lastPedometerDistance: Double = 0
     private var compassRadians: CGFloat?      // CW from north, for PDR stepping
+    // Previous compass sample, for the turn-rate estimate that keeps
+    // mid-rotation samples out of the north calibration.
+    private var lastCompass: (value: CGFloat, at: Date)?
     // North is a fixed calibration of the AR world, not a live compass needle.
     // Core Location headings are noisy around steel/rebar, so blend that
     // calibration on the unit circle instead of assigning every sample.
@@ -467,6 +479,7 @@ final class SurveyEngine: NSObject, ObservableObject {
         poseValid = false
         lastPedometerDistance = 0
         compassRadians = nil
+        lastCompass = nil
         filteredNorthAngle = nil
         poseHistory = []
         phoneAltitude = 0
@@ -534,9 +547,41 @@ final class SurveyEngine: NSObject, ObservableObject {
         let fx = CGFloat(-t.columns.2.x)
         let fy = CGFloat(t.columns.2.z)
         phonePitch = asin(max(-1, min(1, CGFloat(-t.columns.2.y))))
-        let rawHeading: CGFloat? = fx * fx + fy * fy > 0.05  // not pointing straight down
-            ? atan2(fy, fx)
-            : nil
+        // Device azimuth from TWO complementary axes. Camera-forward alone is
+        // degenerate exactly in the pose an operator reads the map in — flat,
+        // camera at the ground — so the heading froze there and heading-up
+        // had nothing truthful to rotate by. The device's LONG axis (top edge
+        // in portrait) is horizontal precisely then; blend toward it as the
+        // camera pitches down. With roll ≈ 0 both axes share an azimuth, so
+        // the crossfade is seamless; the long axis' sign is latched once from
+        // agreement with camera-forward at moderate tilt rather than trusted
+        // from the documented camera-space convention.
+        var ux = CGFloat(-t.columns.0.x)
+        var uy = CGFloat(t.columns.0.z)
+        let f2 = fx * fx + fy * fy
+        let u2 = ux * ux + uy * uy
+        if topAxisSign == 0, f2 > 0.2, u2 > 0.2 {
+            let dot = fx * ux + fy * uy
+            if abs(dot) > 0.3 * sqrt(f2 * u2) { topAxisSign = dot > 0 ? 1 : -1 }
+        }
+        if topAxisSign < 0 { ux = -ux; uy = -uy }
+        // 0 below ~52° camera-down, 1 above ~72°: only a genuinely flat-ish
+        // phone trusts the long axis, so a landscape grip (where the two
+        // azimuths legitimately differ) can never skew the blend.
+        let down = -phonePitch
+        let w = max(0, min(1, (down - 0.9) / 0.35))
+        var rawHeading: CGFloat?
+        if w > 0, u2 > 0.001 {
+            var bx = w * ux / sqrt(u2)
+            var by = w * uy / sqrt(u2)
+            if f2 > 0.001 {
+                bx += (1 - w) * fx / sqrt(f2)
+                by += (1 - w) * fy / sqrt(f2)
+            }
+            rawHeading = bx * bx + by * by > 0.01 ? atan2(by, bx) : nil
+        } else {
+            rawHeading = f2 > 0.05 ? atan2(fy, fx) : nil
+        }
 
         if awaitingAnchor {
             // Resumed survey in a fresh AR frame: hold the published position
@@ -1305,6 +1350,19 @@ extension SurveyEngine: CLLocationManagerDelegate {
         Task { @MainActor [weak self] in
             guard let self, self.phase == .running else { return }
             let compass = CGFloat(degrees * .pi / 180)
+            // How fast the compass bearing is moving right now (rad/s). Kept
+            // across every event — including ones the gates below reject — so
+            // the estimate has no holes.
+            let now = Date()
+            let turnRate: CGFloat
+            if let last = self.lastCompass {
+                let dt = now.timeIntervalSince(last.at)
+                let d = atan2(sin(compass - last.value), cos(compass - last.value))
+                turnRate = dt > 0.02 ? abs(d) / CGFloat(dt) : .infinity
+            } else {
+                turnRate = 0
+            }
+            self.lastCompass = (compass, now)
             // While a resumed survey awaits its anchor, remember the most
             // accurate bearing seen regardless of the gate below — the
             // pollARPose watchdog anchors from it if no fix ever passes
@@ -1336,21 +1394,21 @@ extension SurveyEngine: CLLocationManagerDelegate {
                 self.formResumeAnchor(compass: compass, detail: "compass")
                 return
             }
-            // The compass says the camera's forward direction lies `degrees`
-            // clockwise from north; the same direction is `phi` in map math
-            // angles. North on the map is therefore forward rotated BACK by
-            // that amount — i.e. phi plus the heading (math angles run CCW).
+            // The compass says the device's heading lies `degrees` clockwise
+            // from north; the same direction is `phi` in map math angles.
+            // North on the map is therefore the heading rotated BACK by that
+            // amount — i.e. phi plus the bearing (math angles run CCW).
             //
-            // Calibrate ONLY against a FRESH trusted AR heading. Held flat
-            // over the map, the camera-forward projection is degenerate and
-            // `phoneHeading` freezes — pairing a live compass with that stale
-            // phi measures north wrong by exactly how far the phone has
-            // turned since. The filter absorbed that error within ~a second
-            // of compass events, so an in-place turn briefly pivoted the map
-            // (compass term below) and then "snapped back" as north chased
-            // the corruption. Gated, a flat turn leaves north untouched and
-            // the compass alone rotates the map — the point of heading-up.
-            if let phi = self.phoneHeading, let at = self.phoneHeadingAt,
+            // Calibrate ONLY against a FRESH trusted AR heading (v5.3.1) and
+            // ONLY while the phone is not actively turning (v5.3.2). A stale
+            // or limited-tracking phi paired with a live compass measures
+            // north wrong by however far the phone turned since; and during
+            // a turn, phi (10 Hz poll) and the compass event are skewed in
+            // time, so their sum carries a same-signed transient that the
+            // fast filter would drag north along with — visible as the whole
+            // map wobbling against a static in-place rotation.
+            if turnRate < 0.35,
+               let phi = self.phoneHeading, let at = self.phoneHeadingAt,
                Date().timeIntervalSince(at) < Self.arHeadingFreshFor {
                 let measuredNorth = phi + compass
                 if let filtered = self.filteredNorthAngle {

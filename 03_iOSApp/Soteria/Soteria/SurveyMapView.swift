@@ -331,9 +331,15 @@ struct SurveyMapView: View {
             guard let north = survey.northAngle else { return 0 }
             return .pi / 2 - north
         case .headingUp:
-            // Prefer the gyro-fused compass heading (smooth, Maps-style);
-            // fall back to the raw AR heading only until the compass reports.
-            guard let heading = survey.phoneHeadingCompass ?? survey.phoneHeading
+            // ARKit is the FAST rotation source — gyro-true for a static
+            // in-place turn even with the phone flat or the camera covered.
+            // The fused compass is NOT: indoors near steel its magnetic
+            // anchor barely turns, so CLHeading pivots with the gyro and then
+            // crawls back toward the wrong magnetic bearing — the map
+            // rubber-banded on every static turn. The compass now only
+            // fills in until AR produces a heading (and drives the
+            // pedometer fallback, where it writes phoneHeading itself).
+            guard let heading = survey.phoneHeading ?? survey.phoneHeadingCompass
             else { return 0 }
             return .pi / 2 - heading
         }
@@ -348,7 +354,7 @@ struct SurveyMapView: View {
                     let visible = visibleEstimates(bandsByID: byID)
                     let dt = motion.step(at: now,
                                          targetPosition: survey.phonePosition,
-                                         targetHeading: survey.phoneHeadingCompass ?? survey.phoneHeading,
+                                         targetHeading: survey.phoneHeading ?? survey.phoneHeadingCompass,
                                          targetRotation: targetMapRotation)
                     motion.prune(keeping: Set(visible.map(\.id)))
                     updateFit(size: size, frameInterval: dt, visible: visible)
