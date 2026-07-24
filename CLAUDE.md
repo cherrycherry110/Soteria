@@ -91,7 +91,8 @@ Transitions come from `CMD_*` writes, the SOS wake flood, and the persisted latc
   after 60 s without hearing an ACTIVE neighbour. A failed transition write retries every 10 s
   only while RAM and persistent state differ.
 - INJECT auto-returns to STANDBY on a successful identity write, or after `INJECT_TIMEOUT_MS`
-  (5 min) with none (an abandoned band must not burn cell at the fast adv rate).
+  (10 min since the v1.6-era firmware; was 5) with none (an abandoned band must not burn cell at
+  the fast adv rate).
 
 **SOS lockout (stated once — applies everywhere):** in ACTIVE the band refuses (a) identity
 writes (`id_access_cb` returns `BLE_ATT_ERR_WRITE_NOT_PERMITTED`) and (b) `CMD_INJECT` — the
@@ -140,7 +141,7 @@ both scanners' scan filter, so it must stay there). First 12 bytes:
   | 7      | 1     | BPM: 0 = waiting/stale, 1–254 = reading, **0xFF = sensor malfunction** |
   | 8      | 1     | Beat age in seconds since last detected heartbeat (cap 254; 0xFF = none yet) |
   | 9      | 1     | uint8 counter — bumped each tick, proves liveness |
-  | 10     | 1     | Battery % 0–100 (0xFF = unknown). **Hardcoded to 54 right now** — ADC not wired |
+  | 10     | 1     | Battery % 0–100 (0xFF = unknown). **Placeholder: randomized 20–100 per boot** (was hardcoded 54) — ADC not wired |
   | 11     | 1     | Identity present: 0 = persistent store empty (Open), 1 = injected |
 
 Mesh header at 12–18: originator ID (3 B, == name suffix `AABBCC`), boot ID (1 B, random per
@@ -268,7 +269,7 @@ Enumerates as `/dev/cu.usbmodem*` (`nice!nano`, VID 239A).
   `#define` — drop it (e.g. to 0) when bench-testing on USB.
 
 **Milestone status:**
-- **M1/M2 done** — beacon; GATT + 3 chars + `CMD_*` + state machine + 5-min INJECT timeout.
+- **M1/M2 done** — beacon; GATT + 3 chars + `CMD_*` + state machine + 10-min INJECT timeout.
 - **M4 done** — identity via **`InternalFS` (LittleFS)**: `/identity` + verified `/identity.tmp`
   replacement, full per-state gating (`mfr[11]` mirrors storage). Authorize callbacks run with
   `useAdaCallback=false` (synchronous SD context); flash writes are deferred into `loop()` (temp
@@ -374,7 +375,14 @@ The app:
   (run from the `.xcodeproj` folder; a lone `appintentsmetadataprocessor` warning is normal
   noise). Need a **physical iPhone** — the simulator has no CoreBluetooth.
 - Carries ONE `BuildInfo` enum atop `ContentView.swift` (`stage`, `version`, `date`), rendered
-  by the shared `SoteriaBuildFooter` (SoteriaDesign.swift) on both pages. **MANDATORY on every
+  since v1.1.1 INSIDE the UNFOLDED mode-switcher menu: a disabled title+subtitle row ("BETA
+  v1.1.1" over the build date) in its own Section under the two mode entries. The collapsed
+  bubble is plain "Find ⌄"/"Inject ⌄" (the v1.0.1 tiny-lines-on-the-bubble variant was
+  reverted by user request). There is NO bottom footer anymore (`SoteriaBuildFooter` was
+  deleted; the short-lived barless BETA 1.0 footer included); the mode
+  backdrop runs to the screen's bottom edge. **The version counter was RESET 2026-07-18:
+  ALPHA 6.2.1 → `stage = "BETA"`, `version = "1.0"`** — v6.x references in this file are that
+  pre-reset ALPHA line; bumps continue from 1.0 (1.0.1, 1.1, …) under BETA. **MANDATORY on every
   `.swift` edit:** bump `BuildInfo.version` AND refresh `BuildInfo.date` to the **actual current
   date+time fetched with the `date` command** (`date "+%Y-%m-%d %H:%M"`) — never a guess, in the
   same edit.
@@ -386,9 +394,18 @@ The app:
 
 ### Mode switch (v6.0)
 
-- `AppMode` (`ContentView.swift`) + `AppModePicker`: the top-left large navigation title on BOTH
-  pages is the switch — each page attaches the picker via `.toolbarTitleMenu`, so tapping
-  "Find"/"Inject" opens the same two-entry menu in place. Body is
+- `AppMode` (`ContentView.swift`) + `AppModePicker` + `AppModeSwitcher`: the switch is a
+  top-left toolbar glass bubble on BOTH pages (v6.0.4 — "Find ⌄"/"Inject ⌄",
+  `ToolbarItem(placement: .topBarLeading)`, same native glass treatment as every other toolbar
+  control); tapping it opens the same two-entry menu, which since v1.1.1 also carries the
+  `BuildInfo` version row (see the BuildInfo bullet above). There is NO navigation title on
+  either page (v6.0.5 — the bubble already names the mode; both pages set
+  `.navigationBarTitleDisplayMode(.inline)` with no title string). **iOS 26
+  gotcha (why it is NOT the title):** a LARGE title no longer presents `.toolbarTitleMenu` (no
+  chevron, taps ignored; only INLINE titles keep the affordance) — v6.0–6.0.2 used
+  `.toolbarTitleMenu` as the only switch and shipped with Inject mode unreachable; don't regress
+  to it. Find mode's share menu sits RIGHTMOST in the top-right toolbar group (after refresh,
+  v6.0.4 — it was top-left before the switcher took that slot). Body is
   `Group { switch appMode { … } }`; each mode keeps its own NavigationStack, toolbar, and alerts.
 - ContentView owns everything that must survive a flip: both scanners (`@StateObject`), the
   `SurveyEngine`, and the Inject form drafts (`injectDrafts: [UUID: IdentityDraft]`, passed as a
@@ -425,7 +442,15 @@ reachability thresholds — **30 s unreachable, 5 s "lost" for fast-adv states (
 sliding-window mean — raw RSSI is too jittery for sort order); same serial-op queue (one BLE op
 in flight: connect → discover → op → disconnect → next); both pass
 `CBCentralManagerScanOptionAllowDuplicatesKey: true` (without it iOS delivers one packet per
-peripheral and byte changes stop arriving).
+peripheral and byte changes stop arriving). **Deliberate queue divergence (v1.5.1):** the Inject
+queue's per-op timeout is **12 s** (Find keeps 6 s — its ops target fast-adv ACTIVE bands, while
+Inject's Start Injection connects to STANDBY bands advertising every ~3 s, where 6 s ≈ two
+connect chances and healthy bands timed out), and Inject's status-tracked ops **auto-retry
+transient failures** (timeout / failed connect / mid-op disconnect): 3 attempts total,
+re-enqueued at the BACK of the queue so a bulk SOS reset works through every band instead of
+permanently dropping whichever hit a busy radio moment; retries only run while the band is
+still reachable AND its advertised state still warrants the op (`shouldRetry`). GATT-level
+errors (write not permitted, char not found) still fail immediately; pings never retry.
 
 ### Find mode + app-wide services
 
@@ -482,24 +507,71 @@ peripheral and byte changes stop arriving).
   duplicates the SignalScale color thresholds — **keep the two in sync**. Both targets'
   Info.plists are excluded from folder-sync resources — else "Multiple commands produce
   Info.plist" build failure.
-- Global SOS button: `CMD_WAKE` to every reachable band. It is a toolbar Button with an
-  **anchored `.popover` bubble** (`arrowEdge: .top` — arrowEdge names the popover edge the arrow
-  sits on), NOT a `Menu`: a Menu dismisses the instant an item is tapped, but this bubble stays
-  presented through the send. The bubble is a **Liquid Glass capsule**, not popover chrome:
-  `presentationBackground(.clear)` + `glassEffect(..., in: Capsule())` on the content (the
-  default popover material read as a flat slab next to the glass toolbar), fixed 250 pt width so
-  the two phases don't resize it. Two phases in `sosConfirmBubble`: a lone destructive "Send
-  SOS" text (no icon), then once wakes are in flight the glass turns red
-  (`.regular.tint(SoteriaDesign.emergency)`) and reads "Sending…", auto-dismissing when
-  `busyCount` drains. The
-  separate toolbar "sending" label shows only if the bubble was dismissed early
-  (`isSendingSOS && !showSOSConfirm`). The refresh control is a **`Menu`** whose destructive
-  action clears + rescans. Both replaced the old modal `.alert` confirmations; there is no longer
-  a `showSOSConfirmation`/`showRefreshConfirmation` state. Per-band `bell.fill` writes `CMD_BLINK`
+- **Global SOS = the bottom SOS dome (BETA 1.1, from `design_handoff_sos_button` variant 4a
+  "Solid Dome")**: `CMD_WAKE` to every reachable band. `SOSDomeButton` (ContentView.swift) is a
+  ⌀ 236 pt system-red circle centered at the backdrop's ring origin (50 % width, **102 %**
+  height — the same 2 %-below-bottom rule as the backdrop gradients, so it always fills the
+  innermost target ring exactly), white heavy **28 pt** "SOS" label 74 pt above the circle
+  center (the handoff's 20 pt was enlarged by user request in 1.2; tracking stays 0.06 em),
+  red-glow shadow. Mounted in `contentWithViewSwitch` (`.ignoresSafeArea`, zIndex 5) on every
+  Find surface EXCEPT the survey map; the band list keeps 88 pt bottom padding so rows scroll
+  clear of it. Grey + inert when nothing is commandable (BT down / no bands / send in flight).
+  **Arming is a 3 s HOLD, not a tap** — implemented as a `DragGesture(minimumDistance: 0)`
+  touch-down/up press, NOT `onLongPressGesture` (v1.1.2: its maximumDistance cancelled the hold
+  when the finger drifted; only LIFTING the finger cancels now, and the 3 s trigger fires from
+  the countdown task). While the dome is `enabled`, `.defersSystemGestures(on: .bottom)` is
+  active — the dome sits in the home-indicator zone and a wobbly hold otherwise read as the
+  app-switcher swipe, yanking the app up mid-countdown; app-switching still works via the
+  standard second firmer swipe, and the deferral must be armed BEFORE touch-down (the system
+  arbitrates then), which is why it's gated on `enabled`, not the press. A quick tap or
+  early release only shows a transient glass hint ("Hold the button for 3 seconds to send SOS"),
+  positioned **76 pt above the dome's crown** (v1.2.2 — at the original 32 pt it sat on the
+  hemisphere and read as part of the button);
+  holding counts 3-2-1 on the dome with a **heavy Taptic impact per tick**, a slight
+  0.97 press scale, and the **hold-countdown "Band Ladder"** (BETA 1.2, from
+  `design_handoff_sos_countdown` 5b): `SOSCountdownLadder` (SoteriaDesign.swift, mounted in
+  `findBackground` between backdrop and cascade) locks the three OUTER backdrop ring bands in
+  brighter (red @ 0.22, × 1.5 dark) one per countdown tick — 0.12 s switch-on fade, bands STAY
+  lit, all fade together over 0.25 s on early release. **Timing (v1.2.1, supersedes the
+  handoff's 0.4/1.4/2.4 s): bands light ON the countdown ticks**, because the user wants ring
+  flash and Taptic click exactly synchronous — the ladder is STATELESS (no timer of its own);
+  `SOSDomeButton.tick(to:rungs:)` fires the click, sets the numeral, and bumps the rung count in
+  ONE MainActor statement (click first — the engine has its own residual latency while numeral
+  and ring land on the next display refresh). Don't give the ladder its own timeline again.
+  **Three v1.2.2 sync fixes, all load-bearing — a user reported clicks still lagging the rings
+  after 1.2.1:** (a) clicks come from `SOSHaptics` (ContentView.swift), a shared retained
+  `UIImpactFeedbackGenerator` `prepare()`d when the dome arms, at touch-down, and after every
+  click — NOT `.sensoryFeedback`, which schedules through SwiftUI's update pass and can't
+  pre-warm the Taptic Engine (a cold first click is the whole bug); (b) the rung count lives in
+  `SOSHoldState: ObservableObject` (SoteriaDesign.swift) held by ContentView in plain `@State`
+  (which does NOT subscribe) and observed ONLY by the ladder — as a ContentView `@State Int` +
+  `@Binding` every tick re-rendered the entire Find surface and band list in the click's frame;
+  (c) the countdown task sleeps to **deadlines off one start instant**
+  (`Task.sleep(until:clock:)`), not three chained 1 s sleeps, which drifted late. A completed
+  hold zeroes
+  the rungs in the same tick `sosRadiateStart` sets, so the ladder's fade-out IS the hand-off
+  into the cascade. The ladder is discrete opacity steps (no motion) — acceptable under Reduce
+  Motion per the handoff, no variant needed. Hold
+  completion fires a `.success` notification haptic + `activateSOS()` → `scanner.wakeAll()`. If ≥1 band was
+  commanded, the 15 s **radiate phase** starts (`sosRadiateStart`): `SOSRingCascade`
+  (SoteriaDesign.swift) flashes the four backdrop ring bands red @ 0.24 (× 1.5 dark) in
+  sequence, innermost first, 10 s loop with 0.9 s per-band stagger (peak at 7 %, gone by 20 %,
+  ease-out) — the 15 s cutoff lands exactly after the second wave's flashes fade, so the
+  unmount is invisible; Reduce Motion swaps the cascade for a static red @ 0.12 brighten. Zero
+  bands commanded → "no direct link" hint, NO radiate (mesh-only/restored bands have no direct
+  peripheral; radiating would lie). The old toolbar SOS pill + anchored-popover confirm bubble
+  and its "sending" toolbar label were REMOVED in 1.1 — don't resurrect them; Refresh also ends
+  a running radiate. The refresh control stays a **`Menu`** whose destructive
+  action clears + rescans (replaced the old modal `.alert`). Per-band `bell.fill` writes `CMD_BLINK`
   (only when in SOS + reachable). Rows show identity only when ACTIVE with identity stored;
   collapsed SOS rows show compact `A. Reich`; non-SOS rows never expose a name. Identity is
   fetched once per SOS session (on the false→true ACTIVE transition), cached, nil when the band
-  drops out of ACTIVE. Sort modes: ID / Signal / Pulse; default Pulse. Unreachable
+  drops out of ACTIVE. Sort modes: ID / Signal / Pulse; default Pulse (the control is the shared
+  `BandSortMenu`, also used by Inject mode). Since v1.6 the reachable list is split into two
+  collapsible sections (both expanded by default): **SOS** on top (red, text-only header like
+  Inject mode's), then **STBY** (blue) — INJECT-state bands deliberately live in the STBY list,
+  with the row badge saying `INJECT` (renamed from `SETUP` in v1.6, matching Inject mode's badge
+  wording and size). Unreachable
   bands stay in a collapsed section with last-broadcast BPM frozen. Left column: signal icon +
   `N/10` for direct bands, mesh icon + `via N` for relayed. The RSSI→`N/10`→color mapping lives
   in the shared `SignalScale` enum (ContentView.swift) — change it there only.
@@ -514,24 +586,45 @@ peripheral and byte changes stop arriving).
 ### App design identity (introduced Soteria v5.0 / Inject v2.1)
 
 - `SoteriaDesign.swift` is the visual contract (since v6.0 it also hosts the shared
-  `BlinkingDots` and `SoteriaBuildFooter` used by both modes): **red** is only
+  `BlinkingDots` used by both modes): **red** is only
   SOS, destructive, or genuinely dangerous; **blue** is reserved for operational emphasis
-  (including STBY/SETUP, primary injection workflow, and the locator bell); **purple** is mesh;
+  (including the STBY/INJECT badges, primary injection workflow, and the locator bell); **purple** is mesh;
   **grey** is lost/unavailable. Ordinary toolbar/glass controls and menu symbols use the system
-  primary colour rather than inheriting a global blue tint. The direct-signal scale is the
-  intentional exception: 0-3 red, 4-6 orange, 7-10 green, grey when lost. Its `N/10` text is
-  primary while live and grey only when lost. Keep the Live Activity's duplicated thresholds in
-  sync (`BandActivityAttributes.signalColor`). The battery **icon** is red at <=20%, primary at
-  21-80%, green above 80%, and grey when the band is lost; its percentage stays primary while
-  live and greys only when lost.
+  primary colour rather than inheriting a global blue tint. Intentional exceptions: the
+  direct-signal scale (0-3 red, 4-6 orange, 7-10 green, grey when lost; its `N/10` text is
+  primary while live and grey only when lost — keep the Live Activity's duplicated thresholds in
+  sync, `BandActivityAttributes.signalColor`), the battery traffic light, and the mode
+  backdrops (next bullet). The battery **icon** (v6.1) is green above 50%, yellow at 20-50%, red below
+  20%, and grey when the band is lost; its percentage stays primary while live and greys only
+  when lost. The thresholds are duplicated in the Find `BandRow` and `InjectBandRow` — change
+  both together.
 - Both modes' lists are `ScrollView`/`LazyVStack` collections of the canonical
   `.soteriaBandBubble()` treatment. Do not regress them to plain table rows. Mode-specific row
   content still differs, but the outer padding, radius, and glass are shared.
+- **List section headers are `SoteriaSectionHeader`** (SoteriaDesign.swift, v1.2.1) — plain
+  text, NO glass bubble: headline title in the section's semantic colour, count in secondary on
+  the right; passing an `isExpanded` binding makes the whole header the collapse toggle with a
+  rotating trailing chevron. Since v1.4 ALL four sectioned lists are collapsible (user
+  request): Inject Open (blue, `tray.fill`) is the ONLY one expanded by default; Inject SOS
+  (red, text-only — no symbol, user request), Inject Injected (blue = completed,
+  `checkmark.circle.fill`), and Find Unreachable (grey, `wifi.slash`) start collapsed.
+  The former glass-bubble collapse buttons (Find "Unreachable", Inject "Injected") were
+  replaced by user request in 1.2.1 — don't reintroduce them.
 - Prefer native SwiftUI controls and `.buttonStyle(.glass)` / `.glassProminent`. Custom cards use
-  `.glassEffect`; `SoteriaGlassCard` explicitly substitutes an opaque system grouped surface when
+  `.glassEffect(.regular.interactive())` (v6.2.1 — plain `.regular` renders a milkier frosted
+  platter than the `.glass` buttons; interactive matches the buttons' clearer material, verified
+  side-by-side); `SoteriaGlassCard` explicitly substitutes an opaque system grouped surface when
   `accessibilityReduceTransparency` is set. Do not hard-code translucent backgrounds that bypass
   the user's accessibility setting.
-- `SoteriaBackdrop` is the restrained blue/purple grouped-page background in both modes. System
+- `SoteriaBackdrop(mode:)` (v6.2, from the `design_handoff_mode_backgrounds` spec — geometry
+  and alphas are implemented verbatim from its README) renders the mode-identifying page
+  backgrounds: **Find** = red bottom-anchored stepped "target rings" + a fine red dot grid
+  fading in from the top-left; **Inject** = a soft blue glow rising from the bottom + the same
+  dot grid in blue; both on a flat `systemGroupedBackground` base, static, non-interactive. In
+  dark mode every accent alpha is multiplied ×1.5 (capped). `SoteriaBackdrop()` with no mode =
+  the original restrained blue/purple gradient, kept ONLY for the survey map (it draws its own
+  metric grid; a second screen-fixed pattern underneath would read as broken while the map
+  pans/rotates — v6.1's short-lived square line grid was replaced by this design). System
   navigation/toolbars, alerts, menus, sheets, pickers, and date controls stay native so iOS owns
   their Liquid Glass behavior.
 
@@ -542,9 +635,20 @@ peripheral and byte changes stop arriving).
   and `SurveyEngine.start(scanner:)` runs automatically on first entry. Switching to the list
   preserves running evidence; Refresh clears it; loss/reset of the final SOS band returns to the
   list and freezes the survey (report/data stay exportable). Visuals: red person bubbles, blue
-  `iphone` rescuer bubble; sizes scale with clamped `sqrt(zoom)`. (The decorative blue sonar rings
-  radiating from the phone were **removed** — don't reintroduce `drawRangeRings`.) The former
-  visible survey elapsed timer was removed; JSONL timestamps remain for analysis.
+  `iphone` rescuer bubble; sizes scale with clamped `sqrt(zoom)`; node radius 14 pt since v1.5
+  (was 18 — user found the map cluttered), 95 % ellipses deliberately FAINT (fill 0.06 / stroke
+  0.32 — at the old 0.13/0.65 overlapping ellipses painted the map solid red). Under each bubble:
+  the name, then the ± search radius (primary colour), then — multi-floor only — the ▲/▼ floor
+  offset on its own line in blue (stacked + color-coded, v1.5). The canvas + backdrop are
+  FULL-BLEED since v1.5 (`.ignoresSafeArea()`; the grid draws behind the toolbar bubbles and
+  home-indicator zone) with the control overlays on a clear safe-area-sized sibling and the
+  scale bar compensated via `bottomInset` — don't re-inset the canvas. **Solo mode (v1.5):**
+  selecting a person hides everyone else (draw + hit-test both use `soloEstimates`; auto-fit
+  frames just phone + soloed person; hidden bands keep their display-blend state because pruning
+  runs against the FULL visible set); tapping empty map deselects and brings everyone back; if
+  the soloed person delocalizes the filter falls back to showing all. (The decorative blue sonar
+  rings radiating from the phone were **removed** — don't reintroduce `drawRangeRings`.) The
+  former visible survey elapsed timer was removed; JSONL timestamps remain for analysis.
 - Localization gate: **≥12 spatial samples, no unresolved mirror ambiguity, 95% confidence radius
   ≤20 m**; passing latches into `SurveyEngine.localizedIDs`. Mesh-only/ambiguous/low-confidence/
   under-sampled bands stay off-map behind a glass **Not Localized** button. The button and its
@@ -581,6 +685,14 @@ peripheral and byte changes stop arriving).
   display/report-only, never victim geometry.
 - The red compass control is a real button: it toggles **north-up** and **heading-up**. Map points,
   inverse hit-testing, grid, uncertainty ellipses, and the north arrow share the same rotation.
+  The **metric grid is drawn on the EAST/NORTH axes, not the survey frame's x/y** (v1.2.2):
+  ARKit's world rotation is arbitrary, so the grid used to sit at whatever angle the session
+  happened to start at — visibly skewed in north-up mode, where up IS north. `drawGrid` rotates
+  survey metres through `survey.northAngle` into grid metres (x = easting, y = northing), walks
+  the lines there, and rotates the endpoints back for `screenPoint` — lines run dead
+  vertical/horizontal on screen in north-up and stay true bearings under the rotated map in
+  heading-up, still passing through the survey origin. `northAngle == nil` (no compass fix yet)
+  falls back to `.pi / 2`, which makes the transform the identity — the old survey-axis grid.
   `SurveyEngine` uses Core Location's internal compass as the north authority (and directly for
   pedometer fallback) and circularly filters AR-frame north calibration. **Heading-up rotation
   (and the phone pointer) follow the ARKit heading `phoneHeading`** (v5.3.2); the compass-derived
@@ -640,7 +752,11 @@ v4.0→v4.5 tuning history is not retold here — per-log field-test analysis li
   stationary, MERGE into the newest sample every 2 s as a capped running mean (cap 8) — one
   vantage = one sample's evidence (uncapped stationary appends made ellipses inflate/drift).
   Fresh AR poll per packet + interpolation against a 64-entry timestamped pose ring. Buffers cap
-  at 1200 with oldest-half decimation.
+  at 1200 with oldest-half decimation. Since v1.3 every sample carries the phone **altitude**
+  (`LocatorSample.z`, from ARKit; `phoneAltitude` is no longer log-only) — the multi-floor
+  level model needs it. Altitude is persisted with the session and stays continuous across the
+  resume re-anchor (`frameAnchor.zOffset`, same reopen-where-you-closed assumption as x/y);
+  pre-v1.3 snapshots restore as z 0 (flat), matching how they were recorded.
 - **Solver (`BandLocator` — pure math, no UI/BLE imports, `nonisolated`):** per-band GRID
   POSTERIOR over (x, y) — each cell's best-fit log-distance model `rssi = P0 − 10·n·log10(d)` has
   a CLOSED-FORM (P0, n) via ordinary regression, n clamped [1.5, 5] with a weak prior at 2.7
@@ -660,6 +776,26 @@ v4.0→v4.5 tuning history is not retold here — per-log field-test analysis li
   blend, snaps ≥3 m jumps and mesh→direct transitions. Bands with no direct fix but BNDN links to
   ≥2 confident bands (σ<8 m) get a rough trilateration via a FIXED curve (P0=−55, n=3) — dashed,
   big σ; stale mesh edges filtered (`edge.lastSeen` ≤ 2× `meshEdgeStaleAfter`).
+- **Multi-floor level model (v1.3):** the P0 trick only cancels attenuation that is CONSTANT
+  over the walk — an operator changing floors flips the slab attenuation (measured **10–17
+  dB/storey** on the 2026-07-24 two-floor field log) mid-survey, which the 2-D fit misread as
+  "the band moved" (false `moved-confirmed 9.0 m` ADOPT at t=124.7; σ ballooned 10–16 m). So
+  `solve()` dwell-clusters sample altitudes into walk LEVELS (`clusterLevels`: 0.5 m bins,
+  ±0.8 m claim, ≥6 samples/level, ≥1.6 m separation; stair-transition samples attach to the
+  nearest level but keep their own z for geometry), gives each level its own intercept (exact
+  OLS fixed effects, slope pooled — the slab loss cancels the same way P0 always has; the P0
+  cap applies to the LOUDEST level = the band's own floor), and scores one grid pass per
+  **band-floor hypothesis** (vertical offset to the hypothesised level inside the distance;
+  minimum penalty wins and ships as `BandLocationEstimate.levelZ` — the correct floor for all
+  four bands on the field log). The movement detector predicts each recent raw sample with ITS
+  level's intercept, so floor changes no longer read as moves. One level ≡ the historical 2-D
+  solver **bit-identical** (`multifloor_validate.py` part D must print 0.000000; that script is
+  the current regression baseline). Detector threshold stays 7 dB — the real 1536 move runs
+  7.0–9.4 dB, so any raise that would kill the few residual marginal re-walk HINTs on the
+  two-floor log (759F06, 7.1–8.5 dB — harmless tier, zero false ADOPTs) would blind real moves.
+  UI: the map draws a `▲/▼ N m` line under the ± radius (own line, blue — v1.5) when the band's
+  fitted level differs from the operator's CURRENT altitude by >1.5 m; the people report quotes
+  `level ≈ ±N m above the survey origin` (meters, never "floors" — storey heights vary).
 - **Movement handling:** the solver assumes a STATIC band. `solve()` flags `recentMismatch` on a
   mean-|residual| statistic (≥30 raw samples, `BandLocator.recentMinSamples`; 7 dB — a signed
   mean cancels for lateral moves), gated by an evidence age of 120 s (`moveDetectMinAge`). The
@@ -678,7 +814,7 @@ v4.0→v4.5 tuning history is not retold here — per-log field-test analysis li
   **Collected map data** writes `Soteria-SurveyLog_<stamp>.jsonl`; the status bar's elapsed
   capsule equals the log's `t` column (filming the screen aligns video with log).
 - **Standing rule: no `BandLocator` change ships without replay-validating on ALL field logs**
-  (four as of v4.5; `AnalysisTools/v45_validate.py` is the regression baseline) — paper-correct
+  (five as of v1.3; `AnalysisTools/multifloor_validate.py` is the regression baseline) — paper-correct
   ideas regressed there twice; the harness caught a lobe-teleport bug review missed.
 - **Tested and REJECTED — don't reintroduce without new evidence** (numbers in the AnalysisTools
   README and validate-script docstrings): MAP n-prior scoring, grid boundary-expansion, raised
@@ -707,15 +843,20 @@ v4.0→v4.5 tuning history is not retold here — per-log field-test analysis li
   (`CMD_STANDBY`) + "Inject" (writes identity); if `hasIdentity`, also destructive "Clear
   injected data" (empty write). **ACTIVE** → no form; locked label + destructive **RST** behind a
   second confirmation (`CMD_STANDBY`; clears the SOS latch, inhibits the wake flood).
-- Categories: **SOS** (reachable ACTIVE, always top), **Open** (reachable non-ACTIVE, no
-  identity, expanded), **Injected** (collapsed). Unreachable bands just disappear (they return in
-  range). Ping (`bell.fill`, `CMD_BLINK`) works in any state. Display IDs strip `SOTE-` (and
-  legacy `BAND-`) to the six-hex serial. Restored/already-running CoreBluetooth scans reconcile
-  the published `isScanning` flag (same fix as the Find scanner).
+- Categories (order + defaults reworked v1.4, user request): **Open** (reachable non-ACTIVE, no
+  identity) sits on TOP and is the only section expanded by default — injecting is this page's
+  job; **SOS** (reachable ACTIVE) and **Injected** follow, both collapsed by default. All three
+  headers are collapsible `SoteriaSectionHeader`s (same design as Find's Unreachable). The
+  toolbar carries the shared `BandSortMenu` (ContentView.swift) — the same bubble as Find minus
+  Pulse (ID / Signal, default Signal; `InjectBand` has no BPM), applied within each section with
+  a name tie-break. Unreachable bands just disappear (they return in range). Ping (`bell.fill`,
+  `CMD_BLINK`, same 36 pt glass circle as Find's bell since v1.4) works in any state. Display
+  IDs strip `SOTE-` (and legacy `BAND-`) to the six-hex serial. Restored/already-running
+  CoreBluetooth scans reconcile the published `isScanning` flag (same fix as the Find scanner).
 - Inject mode uses the same glass bubble list, backdrop, native glass buttons, and semantic
   palette as Find mode. Reset/clear remain red; Start Injection, Inject, completed state, and
   STBY remain blue; ordinary controls remain primary, and the ping bell is explicitly blue. In
-  both modes the `ID` label becomes bold when its band bubble is expanded.
+  both modes the `ID` label is always bold (v6.2.1 — it briefly toggled bold-only-when-expanded).
 - Identity writes don't show "Saved" from the GATT callback alone: Inject mode waits for the
   band's own advert to transition INJECT→STANDBY with the expected identity-present bit (set for
   inject/update, clear for wipe); no durable confirmation within 10 s = retryable failure (covers
@@ -808,7 +949,7 @@ BQ25570/BQ25504). **MAX30102 caveat:** needs two rails — ~1.8 V VDD (tiny low-
 VLED+ rail (3.1–5 V, can come off the LiPo); the purple breakouts hide this with an onboard
 regulator.
 
-**Battery % (currently hardcoded `54` at adv offset 10).** Prototype: nRF52840 SAADC + 2:1
+**Battery % (currently a per-boot random 20–100 placeholder at adv offset 10).** Prototype: nRF52840 SAADC + 2:1
 divider **gated by a P-MOSFET**; read infrequently **during the idle beacon** (not a TX/HR burst)
 to avoid load sag; map voltage→% via a LiPo-curve lookup, not linear. Final: **MAX17048** I²C
 fuel gauge (~3 µA) on the MAX30102's bus. Either way the change is local (`mfr_data[10]`); no

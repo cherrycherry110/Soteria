@@ -7,21 +7,24 @@
 
 import SwiftUI
 import CoreBluetooth
+// UIKit only for the SOS hold's feedback generators — see SOSHaptics.
+import UIKit
 
-// Bump these by hand any time the app source is edited. The footer at the
-// bottom of the main screen reads from here so the running build is always
+// Bump these by hand any time the app source is edited. The mode-switcher
+// bubble (AppModeSwitcher) reads from here so the running build is always
 // self-identifying.
 enum BuildInfo {
-    static let stage   = "ALPHA"
-    static let version = "6.0.2"
-    static let date    = "2026-07-18 18:40"
+    // Version counter reset 2026-07-18: ALPHA 6.2.1 → BETA 1.0 (user call).
+    static let stage   = "BETA"
+    static let version = "1.6"
+    static let date    = "2026-07-24 17:02"
 }
 
 /// The two surfaces of the merged app. Find = the rescuer surface (band
 /// list, SOS, localization map); Inject = the former Soteria Inject setup
-/// app, now a mode of this one. The top-left navigation title is the switch:
-/// both pages attach `AppModePicker` as their toolbar title menu, so tapping
-/// "Find" or "Inject" opens the same two-entry picker in place.
+/// app, now a mode of this one. The top-left toolbar bubble is the switch:
+/// both pages place `AppModeSwitcher` at `.topBarLeading`, so tapping
+/// "Find"/"Inject" opens the same two-entry picker in place.
 enum AppMode: String {
     case find   = "Find"
     case inject = "Inject"
@@ -40,6 +43,45 @@ struct AppModePicker: View {
     }
 }
 
+/// The mode switch, as an ordinary top-left toolbar bubble on both pages
+/// (v6.0.4 — same glass treatment as the SOS/sort/refresh controls). It is
+/// NOT the navigation title: on iOS 26 a large title no longer presents
+/// `.toolbarTitleMenu` (no chevron, taps ignored — the affordance only
+/// survives on INLINE titles), which shipped v6.0–6.0.2 with Inject mode
+/// unreachable. Don't move the switch back onto the title.
+struct AppModeSwitcher: View {
+    @Binding var mode: AppMode
+
+    var body: some View {
+        Menu {
+            AppModePicker(mode: $mode)
+            // Build info lives INSIDE the unfolded menu (v1.1.1), not on the
+            // collapsed bubble: a disabled title+subtitle row under the two
+            // mode entries — "BETA v1.1.1" with the build date as the small
+            // second line. Disabled = grey, non-tappable, never dismisses.
+            Section {
+                Button {} label: {
+                    Text("\(BuildInfo.stage) v\(BuildInfo.version)")
+                    Text(BuildInfo.date)
+                }
+                .disabled(true)
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Text(mode.rawValue)
+                    .fontWeight(.semibold)
+                Image(systemName: "chevron.down")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .foregroundStyle(.primary)
+        }
+        .menuOrder(.fixed)
+        .tint(.primary)
+        .accessibilityLabel("Mode: \(mode.rawValue). Switch mode")
+    }
+}
+
 enum BandSortOption: String, CaseIterable, Identifiable {
     case id     = "ID"
     case signal = "Signal"
@@ -53,6 +95,32 @@ enum BandSortOption: String, CaseIterable, Identifiable {
         case .signal: return "dot.radiowaves.left.and.right"
         case .pulse:  return "heart.fill"
         }
+    }
+}
+
+/// The list sort control, shared by the Find and Inject toolbars (v1.4) so
+/// the two pages' bubbles can never drift apart. `options` narrows the menu
+/// where a mode lacks the data — Inject bands never carry a pulse (the HR
+/// sensor only runs in ACTIVE), so the Inject page passes ID/Signal only.
+struct BandSortMenu: View {
+    @Binding var sortOption: BandSortOption
+    var options: [BandSortOption] = BandSortOption.allCases
+
+    var body: some View {
+        Menu {
+            Picker("Sort by", selection: $sortOption) {
+                ForEach(options) { option in
+                    Label(option.rawValue, systemImage: option.icon)
+                        .foregroundStyle(.primary)
+                        .tag(option)
+                }
+            }
+        } label: {
+            Image(systemName: "arrow.up.arrow.down")
+                .foregroundStyle(.primary)
+        }
+        .tint(.primary)
+        .accessibilityLabel("Sort by \(sortOption.rawValue)")
     }
 }
 
@@ -76,19 +144,30 @@ struct ContentView: View {
     // Collapsed by default: unreachable rows are frozen history and must not
     // push live SOS rows off the operator's screen.
     @State private var showUnreachable = false
+    // The live list's state sections (v1.6): both start expanded — this page's
+    // job is seeing the fleet; only Unreachable hides history by default.
+    @State private var showSOSSection = true
+    @State private var showStandbySection = true
     // List ↔ map are two views of the SOS fleet, toggled at bottom-right.
     private enum ViewMode { case list, map }
     @State private var viewMode: ViewMode = .list
     @State private var expandedBands: Set<String> = []
     @State private var sortOption: BandSortOption = .pulse
-    // SOS confirmation bubble (anchored popover off the toolbar button). It
-    // stays presented through the send: confirm phase → red "Sending…" phase
-    // → auto-dismiss when the wake queue drains.
-    @State private var showSOSConfirm = false
-    // Set when Send SOS found nothing commandable (restored/mesh-only bands
-    // have no direct peripheral) — the bubble must SAY so, not dismiss as if
-    // the SOS went out.
-    @State private var sosNoTargets = false
+    // SOS radiate phase (BETA 1.1): set when a completed 3 s hold on the SOS
+    // dome actually commanded at least one band; drives the ring-cascade
+    // background animation for 15 s, then auto-clears.
+    @State private var sosRadiateStart: Date?
+    @State private var sosRadiateTask: Task<Void, Never>?
+    // SOS hold in progress (BETA 1.2): how many countdown "Band Ladder"
+    // ring bands are lit (0–3). The dome bumps it in the same statement as
+    // each countdown tick so ring flash and haptic stay exactly
+    // synchronous; 0 = no hold (or released → the ladder fades). Owned
+    // here — not by the dome — because the ladder lights the BACKDROP's
+    // ring bands (SOSCountdownLadder in findBackground). Deliberately a
+    // reference type in plain @State (v1.2.2): ContentView must NOT observe
+    // it, or every tick would re-render the whole Find surface, band list
+    // included, in the very frame the click fires — see SOSHoldState.
+    @State private var sosHold = SOSHoldState()
     // Mirrors the map's inflated "Not Localized" glass panel: while it is
     // open it covers the bottom-right corner, so the floating list/map
     // switch (which is drawn ABOVE SurveyMapView in this ZStack) must hide.
@@ -99,8 +178,16 @@ struct ContentView: View {
     @State private var exportedReport: ExportedReport?
     @State private var exportStatusText = "Preparing export…"
 
-    private var reachableBands: [DiscoveredBand] {
-        sortedBands(scanner.bands.filter { $0.isReachable })
+    // Reachable bands grouped by state (v1.6, user request): SOS leads, then
+    // everything else under STBY — a band in INJECT is deliberately listed as
+    // STBY here (it's being configured, not in distress; the row badge still
+    // says INJECT). Unreachable stays its own trailing section.
+    private var sosBands: [DiscoveredBand] {
+        sortedBands(scanner.bands.filter { $0.isReachable && $0.isEmergency })
+    }
+
+    private var standbyBands: [DiscoveredBand] {
+        sortedBands(scanner.bands.filter { $0.isReachable && !$0.isEmergency })
     }
 
     private var unreachableBands: [DiscoveredBand] {
@@ -191,20 +278,54 @@ struct ContentView: View {
         }
     }
 
-    /// Find mode — the original Soteria rescuer surface. Its large title
-    /// doubles as the mode switch via the toolbar title menu.
+    /// Find mode — the original Soteria rescuer surface. The top-left
+    /// toolbar bubble is the mode switch (see AppModeSwitcher).
     private var findBody: some View {
         NavigationStack {
             contentWithViewSwitch
-                .navigationTitle("Find")
-                .toolbarTitleMenu {
-                    AppModePicker(mode: $appMode)
-                }
+                // No navigation title (v6.0.5): the top-left AppModeSwitcher
+                // bubble already names the mode; a large title would repeat
+                // it. Inline mode keeps the bar from reserving title space.
+                .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .topBarLeading) {
+                        AppModeSwitcher(mode: $appMode)
+                    }
+                    ToolbarItemGroup(placement: .topBarTrailing) {
+                        // (BETA 1.1: the SOS trigger is no longer up here — it
+                        // is the bottom-center dome, see SOSDomeButton.)
+                        if viewMode == .list {
+                            // Sorting only applies to the list.
+                            BandSortMenu(sortOption: $sortOption)
+                        }
+                        // Morphs open from the toolbar bubble like the share and
+                        // SOS controls; the confirm lives inside it. Clearing
+                        // UI-side state keyed on band IDs alongside the refresh
+                        // keeps a re-discovered band from re-expanding or acting
+                        // as if the user had already interacted with it.
+                        Menu {
+                            Section("Clear all bands and restart the scan?") {
+                                Button(role: .destructive) {
+                                    expandedBands.removeAll()
+                                    viewMode = .list
+                                    endSOSRadiate()
+                                    survey.clear()
+                                    scanner.refresh()
+                                } label: {
+                                    Label("Refresh list", systemImage: "arrow.clockwise")
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                                .foregroundStyle(.primary)
+                        }
+                        .menuOrder(.fixed)
+                        .tint(.primary)
+                        .accessibilityLabel("Refresh list")
                         // One share entry point for the people report and the
                         // raw collected map data. Both write immediately, then
-                        // present the wrapped system share sheet.
+                        // present the wrapped system share sheet. Rightmost by
+                        // design (v6.0.4).
                         Menu {
                             Button {
                                 beginPeopleReportExport()
@@ -233,50 +354,6 @@ struct ContentView: View {
                         .disabled((scanner.bands.isEmpty && !survey.debugLog.hasData) || isExporting)
                         .accessibilityLabel("Share report or collected map data")
                     }
-                    ToolbarItemGroup(placement: .topBarTrailing) {
-                        // The "sending" label sits in its own toolbar slot to
-                        // the left of the SOS button while a wake is in flight.
-                        // While the SOS bubble itself is up it already shows
-                        // the red "Sending…" phase, so the label only appears
-                        // if the operator dismissed the bubble early.
-                        if isSendingSOS && !showSOSConfirm {
-                            // The toolbar item's glass platter clips tight to
-                            // the Text by default; the leading padding gives
-                            // the word room to breathe instead of butting
-                            // against the bubble's left edge.
-                            Text("sending")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                                .padding(.leading, 8)
-                        }
-                        sosButton
-                        if viewMode == .list {
-                            sortMenu   // sorting only applies to the list
-                        }
-                        // Morphs open from the toolbar bubble like the share and
-                        // SOS controls; the confirm lives inside it. Clearing
-                        // UI-side state keyed on band IDs alongside the refresh
-                        // keeps a re-discovered band from re-expanding or acting
-                        // as if the user had already interacted with it.
-                        Menu {
-                            Section("Clear all bands and restart the scan?") {
-                                Button(role: .destructive) {
-                                    expandedBands.removeAll()
-                                    viewMode = .list
-                                    survey.clear()
-                                    scanner.refresh()
-                                } label: {
-                                    Label("Refresh list", systemImage: "arrow.clockwise")
-                                }
-                            }
-                        } label: {
-                            Image(systemName: "arrow.clockwise")
-                                .foregroundStyle(.primary)
-                        }
-                        .menuOrder(.fixed)
-                        .tint(.primary)
-                        .accessibilityLabel("Refresh list")
-                    }
                 }
                 .sheet(item: $exportedReport,
                        onDismiss: { withAnimation { isExporting = false } }) { report in
@@ -287,10 +364,7 @@ struct ContentView: View {
                         .presentationDetents([.medium, .large])
                 }
                 .safeAreaInset(edge: .bottom, spacing: 0) {
-                    VStack(spacing: 0) {
-                        if isExporting { exportStatusBar }
-                        SoteriaBuildFooter()
-                    }
+                    if isExporting { exportStatusBar }
                 }
                 // (The survey's scenePhase/hasSOSBand lifecycle guards live
                 // on the root Group in `body` — they must keep firing while
@@ -305,6 +379,21 @@ struct ContentView: View {
     private var contentWithViewSwitch: some View {
         ZStack(alignment: .bottomTrailing) {
             content
+            // The SOS dome (BETA 1.1) lives on every Find surface except the
+            // survey map (which owns its own bottom-of-screen UI). It sits
+            // above the list content per the handoff, below the map switch.
+            if !(viewMode == .map && hasSOSBand) {
+                SOSDomeButton(
+                    enabled: scanner.state == .poweredOn && !scanner.bands.isEmpty
+                        && !isSendingSOS && sosRadiateStart == nil,
+                    radiating: sosRadiateStart != nil,
+                    hold: sosHold,
+                    onActivate: { activateSOS() }
+                )
+                .ignoresSafeArea()
+                .zIndex(5)
+                .transition(.opacity)
+            }
             if hasSOSBand && !mapNotLocalizedOpen {
                 Button {
                     if viewMode == .list {
@@ -380,110 +469,28 @@ struct ContentView: View {
         .transition(.move(edge: .bottom).combined(with: .opacity))
     }
 
-    private var sortMenu: some View {
-        Menu {
-            Picker("Sort by", selection: $sortOption) {
-                ForEach(BandSortOption.allCases) { option in
-                    Label(option.rawValue, systemImage: option.icon)
-                        .foregroundStyle(.primary)
-                        .tag(option)
-                }
-            }
-        } label: {
-            Image(systemName: "arrow.up.arrow.down")
-                .foregroundStyle(.primary)
+    /// A completed 3 s hold on the SOS dome. Sends the wake burst and, when
+    /// at least one band could be commanded, starts the 15 s ring-cascade
+    /// radiate phase. Returns false when nothing was commandable
+    /// (restored/mesh-only bands have no direct peripheral) so the dome can
+    /// SAY so instead of pretending the SOS went out.
+    private func activateSOS() -> Bool {
+        let sent = scanner.wakeAll()
+        guard sent > 0 else { return false }
+        sosRadiateStart = Date()
+        sosRadiateTask?.cancel()
+        sosRadiateTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 15_000_000_000)
+            guard !Task.isCancelled else { return }
+            sosRadiateStart = nil
         }
-        .tint(.primary)
-        .accessibilityLabel("Sort by \(sortOption.rawValue)")
+        return true
     }
 
-    private var sosButton: some View {
-        // An anchored popover, not a Menu: a Menu dismisses the instant an
-        // item is tapped, but this bubble must stay up through the send to
-        // show the red "Sending…" phase, then retire itself.
-        Button {
-            sosNoTargets = false
-            showSOSConfirm = true
-        } label: {
-            Image(systemName: "sos")
-                .symbolEffect(.pulse, options: .repeating, isActive: isSendingSOS)
-        }
-        .tint(SoteriaDesign.emergency)
-        .disabled(scanner.bands.isEmpty || scanner.state != .poweredOn || isSendingSOS)
-        .accessibilityLabel(isSendingSOS ? "Sending SOS" : "Send SOS")
-        // arrowEdge names the edge of the POPOVER the arrow sits on: the
-        // button lives in the top toolbar, so the arrow goes on the popover's
-        // top edge and the bubble grows downward.
-        .popover(isPresented: $showSOSConfirm,
-                 attachmentAnchor: .rect(.bounds),
-                 arrowEdge: .top) {
-            sosConfirmBubble
-                .presentationCompactAdaptation(.popover)
-        }
-    }
-
-    /// Two phases inside one bubble: a lone destructive "Send SOS" text (no
-    /// icon), then — once the wake commands are in flight — the whole bubble
-    /// turns red and reads "Sending…" until the GATT queue drains, at which
-    /// point it dismisses itself.
-    ///
-    /// The popover chrome itself is made CLEAR and the bubble is drawn as a
-    /// Liquid Glass capsule (`glassEffect`) — the default popover material
-    /// read as a flat slab next to the glass toolbar. Fixed width so the
-    /// confirm and Sending phases don't resize the bubble mid-send.
-    private var sosConfirmBubble: some View {
-        Group {
-            if isSendingSOS {
-                Text("Sending…")
-                    .font(.headline)
-                    .foregroundStyle(.white)
-            } else if sosNoTargets {
-                // Nothing was commandable — restored and mesh-only bands have
-                // no direct peripheral. Dismissing silently here read exactly
-                // like a successful send.
-                Text("No direct link to any band yet — move closer and retry.")
-                    .font(.subheadline.weight(.semibold))
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 16)
-            } else {
-                Button(role: .destructive) {
-                    let sent = scanner.wakeAll()
-                    // busyCount updates synchronously in wakeAll; zero
-                    // enqueued wakes means no band could be commanded — say
-                    // so instead of dismissing as if the SOS went out.
-                    if sent == 0 {
-                        sosNoTargets = true
-                        Task { @MainActor in
-                            try? await Task.sleep(nanoseconds: 2_500_000_000)
-                            sosNoTargets = false
-                            showSOSConfirm = false
-                        }
-                    } else if !isSendingSOS {
-                        showSOSConfirm = false
-                    }
-                } label: {
-                    Text("Send SOS")
-                        .font(.headline)
-                        .foregroundStyle(SoteriaDesign.emergency)
-                        .frame(maxWidth: .infinity)
-                        .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .frame(width: 250)
-        .padding(.vertical, 16)
-        .glassEffect(
-            isSendingSOS ? .regular.tint(SoteriaDesign.emergency)
-                         : .regular.interactive(),
-            in: Capsule()
-        )
-        .padding(12)
-        .presentationBackground(.clear)
-        .onChange(of: isSendingSOS) { _, sending in
-            // Wake queue drained → the SOS burst is done; retire the bubble.
-            if !sending { showSOSConfirm = false }
-        }
+    private func endSOSRadiate() {
+        sosRadiateTask?.cancel()
+        sosRadiateTask = nil
+        sosRadiateStart = nil
     }
 
     @ViewBuilder
@@ -502,35 +509,63 @@ struct ContentView: View {
         }
     }
 
+    /// Find backdrop + the SOS overlays: the hold-countdown band ladder and
+    /// the post-send ring cascade (each renders nothing while inactive; a
+    /// completed hold zeroes `sosHoldRungs` and sets `sosRadiateStart` in
+    /// the same tick, so the ladder's 0.25 s fade-out IS the hand-off into
+    /// the cascade). One definition so the list, empty, and status surfaces
+    /// can't drift apart.
+    private var findBackground: some View {
+        ZStack {
+            SoteriaBackdrop(mode: .find)
+            SOSCountdownLadder(hold: sosHold)
+            SOSRingCascade(startedAt: sosRadiateStart)
+        }
+    }
+
     private var bandsList: some View {
         ZStack {
-            SoteriaBackdrop()
+            findBackground
             ScrollView {
                 LazyVStack(spacing: 12) {
-                    ForEach(reachableBands) { band in
-                        bandRow(for: band).soteriaBandBubble()
+                    if !sosBands.isEmpty {
+                        // Text-only header, matching Inject mode's SOS
+                        // section — no "sos" symbol (user request there).
+                        SoteriaSectionHeader(title: "SOS",
+                                             count: sosBands.count,
+                                             color: SoteriaDesign.emergency,
+                                             isExpanded: $showSOSSection)
+                        if showSOSSection {
+                            ForEach(sosBands) { band in
+                                bandRow(for: band).soteriaBandBubble()
+                            }
+                        }
+                    }
+
+                    if !standbyBands.isEmpty {
+                        // Blue per the palette (STBY is operational, not
+                        // lost); also hosts INJECT-state bands — see the
+                        // grouping comment on `standbyBands`.
+                        SoteriaSectionHeader(title: "STBY",
+                                             count: standbyBands.count,
+                                             color: SoteriaDesign.normal,
+                                             isExpanded: $showStandbySection)
+                        if showStandbySection {
+                            ForEach(standbyBands) { band in
+                                bandRow(for: band).soteriaBandBubble()
+                            }
+                        }
                     }
 
                     if !unreachableBands.isEmpty {
-                        Button {
-                            withAnimation(.smooth(duration: 0.22)) {
-                                showUnreachable.toggle()
-                            }
-                        } label: {
-                            HStack {
-                                Image(systemName: "wifi.slash")
-                                Text("Unreachable")
-                                Spacer()
-                                Text("\(unreachableBands.count)")
-                                    .foregroundStyle(.secondary)
-                                Image(systemName: "chevron.down")
-                                    .rotationEffect(.degrees(showUnreachable ? 180 : 0))
-                            }
-                            .foregroundStyle(SoteriaDesign.unavailable)
-                            .padding(.horizontal, 14)
-                            .frame(height: 46)
-                        }
-                        .buttonStyle(.glass)
+                        // Plain-text collapsible header (v1.2.1) — same
+                        // design as Inject's section headers; grey =
+                        // unreachable per the semantic palette.
+                        SoteriaSectionHeader(title: "Unreachable",
+                                             icon: "wifi.slash",
+                                             count: unreachableBands.count,
+                                             color: SoteriaDesign.unavailable,
+                                             isExpanded: $showUnreachable)
 
                         if showUnreachable {
                             ForEach(unreachableBands) { band in
@@ -541,7 +576,9 @@ struct ContentView: View {
                 }
                 .padding(.horizontal, SoteriaDesign.pagePadding)
                 .padding(.vertical, 12)
-                .padding(.bottom, hasSOSBand ? 66 : 0)
+                // Clearance so the last row scrolls clear of the SOS dome
+                // (top ~102 pt above the screen bottom) and the map switch.
+                .padding(.bottom, 88)
             }
         }
     }
@@ -565,7 +602,7 @@ struct ContentView: View {
 
     private var statusView: some View {
         ZStack {
-            SoteriaBackdrop()
+            findBackground
             ContentUnavailableView(
                 stateLabel,
                 systemImage: "antenna.radiowaves.left.and.right.slash",
@@ -576,7 +613,7 @@ struct ContentView: View {
 
     private var emptyView: some View {
         ZStack {
-            SoteriaBackdrop()
+            findBackground
             ContentUnavailableView(
                 "Searching for bands…",
                 systemImage: "dot.radiowaves.left.and.right",
@@ -602,6 +639,259 @@ struct ContentView: View {
         case .poweredOff: return "Turn Bluetooth on in Control Center to scan for bands."
         case .unauthorized: return "Enable Bluetooth access for Soteria in Settings."
         default: return ""
+        }
+    }
+}
+
+/// Taptic Engine driver for the SOS hold countdown (v1.2.2).
+///
+/// The clicks used to come from `.sensoryFeedback(trigger: countdown)`, which
+/// schedules the haptic through SwiftUI's own update pass and offers no way to
+/// pre-warm the Taptic Engine. A cold engine costs tens of milliseconds on the
+/// FIRST click of a hold — the ring band lit and the numeral changed while the
+/// click was still arriving, which is exactly the "clicks and animation don't
+/// sync up" the operator reported. A single retained generator, `prepare()`d
+/// at touch-down and again right after every click, stays warm for the whole
+/// 3 s hold, and firing it imperatively puts the click in the SAME statement
+/// as the visual change instead of a later SwiftUI pass.
+///
+/// Main-thread only by construction: every call site is a gesture callback or
+/// a `@MainActor` task inside `SOSDomeButton`.
+@MainActor
+final class SOSHaptics {
+    static let shared = SOSHaptics()
+
+    private let impact = UIImpactFeedbackGenerator(style: .heavy)
+    private let notice = UINotificationFeedbackGenerator()
+
+    private init() {}
+
+    /// Spin the engine up ahead of the first click (dome appearing/arming and
+    /// again at touch-down). A prepared engine idles back down after a few
+    /// seconds, hence the re-prepare on every click below.
+    func warmUp() {
+        impact.prepare()
+        notice.prepare()
+    }
+
+    /// One countdown click, at full intensity.
+    func click() {
+        impact.impactOccurred(intensity: 1.0)
+        impact.prepare()      // keep it warm for the tick one second from now
+    }
+
+    func success() {
+        notice.notificationOccurred(.success)
+    }
+}
+
+/// The SOS dome (BETA 1.1, `design_handoff_sos_button` variant 4a "Solid
+/// Dome"): a ⌀ 236 pt system-red circle centered at the backdrop's ring
+/// origin (50 % width, 102 % height) — it fills the innermost target ring
+/// exactly and rises ~100 pt above the bottom edge as a dome. The white
+/// heavy "SOS" label sits 74 pt above the circle center.
+///
+/// Arming is HOLD-based, not tap-based (a rescue-scene pocket tap must not
+/// wake a whole fleet): a quick tap only shows a "hold for 3 seconds" hint;
+/// a sustained press counts 3-2-1 on the dome with a strong Taptic hit per
+/// second while the backdrop's `SOSCountdownLadder` locks ring bands in
+/// outward (BETA 1.2, via the `holdRungs` binding — bumped on the exact
+/// countdown ticks so ring and click stay synchronous), and completing the 3 s
+/// hold fires `onActivate` — ContentView sends the wake burst and starts
+/// the 15 s `SOSRingCascade` radiate phase. Releasing early cancels and
+/// shows the hint. `onActivate` returning false (nothing commandable)
+/// surfaces the "no direct link" hint instead of pretending the SOS went
+/// out.
+struct SOSDomeButton: View {
+    /// False greys the dome and ignores presses (no bands / BT down / a
+    /// send already in flight).
+    let enabled: Bool
+    /// True while the 15 s radiate phase runs — the dome stays red but
+    /// refuses a re-trigger.
+    let radiating: Bool
+    /// Lit ring-band count (0–3) for the backdrop's `SOSCountdownLadder`,
+    /// bumped in the SAME statement as each countdown tick and click. Held in
+    /// a reference type (see `SOSHoldState`) and taken as a plain `let`: the
+    /// dome writes it and never reads it, so a tick repaints the ladder only.
+    let hold: SOSHoldState
+    let onActivate: () -> Bool
+
+    @State private var countdown: Int?
+    @State private var hint: String?
+    @State private var holdTask: Task<Void, Never>?
+    @State private var hintTask: Task<Void, Never>?
+    // Suppresses the released-early hint on the release that FOLLOWS a
+    // completed hold (the trigger fires while the finger is still down).
+    @State private var didTrigger = false
+    @State private var isPressing = false
+
+    private let domeDiameter: CGFloat = 236
+
+    var body: some View {
+        GeometryReader { geo in
+            let w = geo.size.width
+            // Ring origin: 2 % of height below the bottom edge — the same
+            // rule the backdrop's gradients use, so the dome always fills
+            // the innermost ring band exactly.
+            let centerY = geo.size.height * 1.02
+            ZStack {
+                if let hint {
+                    Text(hint)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(SoteriaDesign.emergency)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .frame(maxWidth: 300)
+                        .glassEffect(.regular.interactive(), in: Capsule())
+                        // 76 pt above the dome's crown (v1.2.2, was 32): at
+                        // 32 the capsule sat right on the hemisphere and read
+                        // as part of the button.
+                        .position(x: w / 2, y: centerY - domeDiameter / 2 - 76)
+                        .transition(.opacity.combined(with: .move(edge: .bottom)))
+                }
+                Circle()
+                    .fill(enabled || radiating
+                          ? SoteriaDesign.emergency
+                          : SoteriaDesign.unavailable.opacity(0.55))
+                    .frame(width: domeDiameter, height: domeDiameter)
+                    .shadow(color: (enabled || radiating)
+                                ? SoteriaDesign.emergency.opacity(0.45)
+                                : .clear,
+                            radius: 15, x: 0, y: -6)
+                    // Slight press feedback during an armed hold (spec's
+                    // optional ~0.97 scale); keyed to the countdown, not
+                    // raw touch, so a press on a disabled dome stays inert.
+                    .scaleEffect(countdown != nil ? 0.97 : 1)
+                    .position(x: w / 2, y: centerY)
+                    // NOT onLongPressGesture: its maximumDistance cancels the
+                    // hold the moment the finger drifts, and the dome sits in
+                    // the home-indicator zone where a wobbly press reads as
+                    // the app-switcher swipe. This zero-distance drag is a
+                    // pure touch-down/touch-up press — only LIFTING the
+                    // finger cancels; movement never does. The 3 s trigger
+                    // comes from the countdown task itself.
+                    .gesture(
+                        DragGesture(minimumDistance: 0)
+                            .onChanged { _ in
+                                guard !isPressing else { return }
+                                isPressing = true
+                                beginHold()
+                            }
+                            .onEnded { _ in
+                                isPressing = false
+                                endHold()
+                            }
+                    )
+                    .accessibilityLabel("Send SOS")
+                    .accessibilityHint("Hold for three seconds to wake every reachable band")
+                    .accessibilityAddTraits(.isButton)
+                Group {
+                    if let countdown {
+                        Text("\(countdown)")
+                            .font(.system(size: 34, weight: .heavy, design: .rounded))
+                            .monospacedDigit()
+                            .contentTransition(.numericText(countsDown: true))
+                    } else {
+                        // 28 pt (up from the handoff's 20 pt, user request
+                        // BETA 1.2); tracking stays the spec's 0.06 em.
+                        Text("SOS")
+                            .font(.system(size: 28, weight: .heavy))
+                            .tracking(1.7)
+                    }
+                }
+                .foregroundStyle(.white)
+                .position(x: w / 2, y: centerY - 74)
+                .allowsHitTesting(false)
+            }
+        }
+        // Warm the Taptic Engine as soon as the dome can actually be armed,
+        // so even the touch-down click of a hold starts from a ready engine
+        // (it is re-warmed at touch-down and after every tick as well).
+        .onAppear { if enabled { SOSHaptics.shared.warmUp() } }
+        .onChange(of: enabled) { _, on in
+            if on { SOSHaptics.shared.warmUp() }
+        }
+        // The dome overlaps the home-indicator zone, and iOS happily reads a
+        // slightly-moving SOS hold as the app-switcher swipe — yanking the
+        // app upward and killing the countdown. While the dome is armed the
+        // bottom edge gesture is DEFERRED: a hold belongs to the dome, and a
+        // deliberate app-switch swipe still works, it just needs the
+        // standard second, firmer swipe. Must be active BEFORE the touch
+        // lands (the system arbitrates at touch-down), hence gated on
+        // `enabled`, not on the press itself.
+        .defersSystemGestures(on: enabled ? .bottom : [])
+    }
+
+    private func beginHold() {
+        guard enabled, !radiating else { return }
+        didTrigger = false
+        // Top the engine up for the two ticks that follow; the touch-down
+        // click itself goes out in tick(to:rungs:) below.
+        SOSHaptics.shared.warmUp()
+        tick(to: 3, rungs: 1)
+        holdTask?.cancel()
+        holdTask = Task { @MainActor in
+            // Deadlines off ONE start instant, not three chained one-second
+            // sleeps: a sleep only guarantees a MINIMUM, so chaining them let
+            // each tick land a little later than the last and the hold ran
+            // measurably past 3 s.
+            let start = ContinuousClock.now
+            for n in [2, 1] {                  // "2" → 2 bands, "1" → 3 bands
+                try? await Task.sleep(until: start + .seconds(3 - n),
+                                      clock: .continuous)
+                guard !Task.isCancelled else { return }
+                tick(to: n, rungs: 4 - n)
+            }
+            try? await Task.sleep(until: start + .seconds(3), clock: .continuous)
+            guard !Task.isCancelled else { return }
+            trigger()
+        }
+    }
+
+    /// One countdown step: click, numeral, ring band — in that order and in
+    /// one MainActor statement (v1.2.2). The click leads deliberately: the
+    /// Taptic Engine still has a small latency of its own, while the numeral
+    /// and the ring band land on the next display refresh, so firing the
+    /// haptic first is what puts all three in the same perceived instant.
+    private func tick(to value: Int, rungs: Int) {
+        SOSHaptics.shared.click()
+        withAnimation(.snappy(duration: 0.15)) { countdown = value }
+        hold.rungs = rungs
+    }
+
+    private func endHold() {
+        holdTask?.cancel()
+        holdTask = nil
+        hold.rungs = 0
+        let releasedEarly = countdown != nil && !didTrigger
+        withAnimation(.snappy(duration: 0.15)) { countdown = nil }
+        if releasedEarly {
+            showHint("Hold the button for 3 seconds to send SOS")
+        }
+    }
+
+    private func trigger() {
+        didTrigger = true
+        holdTask?.cancel()
+        holdTask = nil
+        SOSHaptics.shared.success()
+        // Zero the ladder BEFORE activating: its fade-out and the cascade's
+        // first wave then start in the same tick — the hand-off.
+        hold.rungs = 0
+        withAnimation(.snappy(duration: 0.15)) { countdown = nil }
+        if !onActivate() {
+            showHint("No direct link to any band yet — move closer and retry.")
+        }
+    }
+
+    private func showHint(_ text: String) {
+        withAnimation(.easeOut(duration: 0.2)) { hint = text }
+        hintTask?.cancel()
+        hintTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.3)) { hint = nil }
         }
     }
 }
@@ -714,7 +1004,7 @@ struct BandRow: View {
                             HStack(spacing: 4) {
                                 Text("ID")
                                     .foregroundStyle(.secondary)
-                                    .fontWeight(isExpanded ? .bold : .regular)
+                                    .fontWeight(.bold)
                                 Text(serialNumber)
                             }
                         }
@@ -728,11 +1018,12 @@ struct BandRow: View {
                             .accessibilityLabel("Emergency mode")
                     } else if band.advState == 2 {
                         // INJECT: the band is being configured in Inject
-                        // mode right now — not asleep.
-                        Text("SETUP")
+                        // mode right now — not asleep. Same wording as the
+                        // Inject page's badge (was "SETUP" before v1.6).
+                        Text("INJECT")
                             .font(.subheadline.weight(.bold))
                             .foregroundStyle(SoteriaDesign.normal)
-                            .accessibilityLabel("Setup (inject) mode")
+                            .accessibilityLabel("Inject mode")
                     } else {
                         Text("STBY")
                             .font(.subheadline.weight(.bold))
@@ -1036,11 +1327,13 @@ struct BandRow: View {
         }
     }
 
+    // v6.1 traffic-light thresholds (keep in sync with InjectBandRow):
+    // >50% green, 20–50% yellow, <20% red; grey when the band is lost.
     private func batteryIconColor(for pct: Int) -> Color {
         if !band.isReachable || band.isLost { return SoteriaDesign.unavailable }
-        if pct <= 20 { return .red }
-        if pct > 80 { return .green }
-        return .primary
+        if pct > 50 { return .green }
+        if pct >= 20 { return .yellow }
+        return .red
     }
 
     private var batteryTextColor: Color {

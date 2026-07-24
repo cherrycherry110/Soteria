@@ -118,8 +118,14 @@ struct InjectModeView: View {
     @ObservedObject var scanner: InjectScanner
     @Binding var mode: AppMode
     @Binding var drafts: [UUID: IdentityDraft]
-    @State private var showInjected = false   // collapsed by default — these
-                                              //   bands are "done"
+    // Section collapse (v1.4, user request): every class is collapsible with
+    // the same plain-text header design as Find's Unreachable section. Only
+    // Open — the bands the operator came here to configure — starts expanded;
+    // SOS and Injected start collapsed.
+    @State private var showSOS = false
+    @State private var showOpen = true
+    @State private var showInjected = false
+    @State private var sortOption: BandSortOption = .signal
     @State private var expandedBands: Set<UUID> = []
     @State private var clearConfirmationBandID: UUID?
     @State private var resetConfirmationBandID: UUID?
@@ -129,28 +135,52 @@ struct InjectModeView: View {
     // value in surfacing "last seen 4 m ago" for a band the user can't act on
     // anyway.
     // Open: reachable, no identity in NVS — the bands the user came here to
-    // configure. Always visible.
+    // configure. Top of the list, expanded by default.
     private var sosBands: [InjectBand] {
-        scanner.bands.filter { $0.isReachable && $0.state == .active }
+        sortedBands(scanner.bands.filter { $0.isReachable && $0.state == .active })
     }
     private var openBands: [InjectBand] {
-        scanner.bands.filter { $0.isReachable && $0.state != .active && !$0.hasIdentity }
+        sortedBands(scanner.bands.filter { $0.isReachable && $0.state != .active && !$0.hasIdentity })
     }
-    // Injected: reachable, identity already stored. Pushed into a collapsed
-    // section so a long list of done bands doesn't crowd the open ones.
+    // Injected: reachable, identity already stored. Collapsed by default so a
+    // long list of done bands doesn't crowd the open ones.
     private var injectedBands: [InjectBand] {
-        scanner.bands.filter { $0.isReachable && $0.state != .active && $0.hasIdentity }
+        sortedBands(scanner.bands.filter { $0.isReachable && $0.state != .active && $0.hasIdentity })
+    }
+
+    /// The user's chosen sort, applied within each section. Same control as
+    /// the Find page minus Pulse — an Inject band never carries a BPM (the
+    /// HR sensor only runs in ACTIVE and this scanner doesn't parse it).
+    /// Name tie-break so equal-RSSI bands can't swap rows between publishes.
+    private func sortedBands(_ bands: [InjectBand]) -> [InjectBand] {
+        bands.sorted { lhs, rhs in
+            switch sortOption {
+            case .id:
+                return lhs.name < rhs.name
+            case .signal, .pulse:   // .pulse is never offered on this page
+                if lhs.rssi != rhs.rssi { return lhs.rssi > rhs.rssi }
+                return lhs.name < rhs.name
+            }
+        }
     }
 
     var body: some View {
         NavigationStack {
             content
-                .navigationTitle("Inject")
-                .toolbarTitleMenu {
-                    AppModePicker(mode: $mode)
-                }
+                // No navigation title (v6.0.5): the top-left AppModeSwitcher
+                // bubble already names the mode (matches Find mode).
+                .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
-                    ToolbarItem(placement: .topBarTrailing) {
+                    // Top-left mode switch, same bubble as Find mode (see
+                    // AppModeSwitcher for the iOS 26 title-menu gotcha).
+                    ToolbarItem(placement: .topBarLeading) {
+                        AppModeSwitcher(mode: $mode)
+                    }
+                    ToolbarItemGroup(placement: .topBarTrailing) {
+                        // Same sort bubble as the Find page (v1.4), minus the
+                        // Pulse option — see sortedBands.
+                        BandSortMenu(sortOption: $sortOption,
+                                     options: [.id, .signal])
                         // Morphs open from the toolbar bubble (same treatment as
                         // the Find page's share/SOS controls) instead of a modal
                         // alert.
@@ -206,7 +236,6 @@ struct InjectModeView: View {
                 } message: { band in
                     Text("This is the second confirmation. \(band.name) will leave SOS mode and its saved SOS state will be cleared.")
                 }
-                .safeAreaInset(edge: .bottom, spacing: 0) { SoteriaBuildFooter() }
         }
     }
 
@@ -227,43 +256,43 @@ struct InjectModeView: View {
 
     private var bandsList: some View {
         ZStack {
-            SoteriaBackdrop()
+            SoteriaBackdrop(mode: .inject)
             ScrollView {
                 LazyVStack(spacing: 12) {
-                    if !sosBands.isEmpty {
-                        sectionHeader("SOS", icon: "sos", count: sosBands.count,
-                                      color: SoteriaDesign.emergency)
-                        ForEach(sosBands) { band in
-                            bandRow(for: band).soteriaBandBubble()
+                    // Open leads (v1.4, user request): injecting is the job of
+                    // this page, so the bands still to be configured sit on
+                    // top and are the only section expanded by default.
+                    if !openBands.isEmpty {
+                        SoteriaSectionHeader(title: "Open", icon: "tray.fill",
+                                             count: openBands.count,
+                                             color: SoteriaDesign.normal,
+                                             isExpanded: $showOpen)
+                        if showOpen {
+                            ForEach(openBands) { band in
+                                bandRow(for: band).soteriaBandBubble()
+                            }
                         }
                     }
 
-                    if !openBands.isEmpty {
-                        sectionHeader("Open", icon: "tray.fill", count: openBands.count,
-                                      color: SoteriaDesign.normal)
-                        ForEach(openBands) { band in
-                            bandRow(for: band).soteriaBandBubble()
+                    if !sosBands.isEmpty {
+                        // Text-only header by request — no "sos" symbol.
+                        SoteriaSectionHeader(title: "SOS", count: sosBands.count,
+                                             color: SoteriaDesign.emergency,
+                                             isExpanded: $showSOS)
+                        if showSOS {
+                            ForEach(sosBands) { band in
+                                bandRow(for: band).soteriaBandBubble()
+                            }
                         }
                     }
 
                     if !injectedBands.isEmpty {
-                        Button {
-                            withAnimation(.smooth(duration: 0.22)) { showInjected.toggle() }
-                        } label: {
-                            HStack {
-                                Image(systemName: "checkmark.circle.fill")
-                                Text("Injected")
-                                Spacer()
-                                Text("\(injectedBands.count)")
-                                    .foregroundStyle(.secondary)
-                                Image(systemName: "chevron.down")
-                                    .rotationEffect(.degrees(showInjected ? 180 : 0))
-                            }
-                            .foregroundStyle(.primary)
-                            .padding(.horizontal, 14)
-                            .frame(height: 46)
-                        }
-                        .buttonStyle(.glass)
+                        // Blue = completed state per the palette.
+                        SoteriaSectionHeader(title: "Injected",
+                                             icon: "checkmark.circle.fill",
+                                             count: injectedBands.count,
+                                             color: SoteriaDesign.normal,
+                                             isExpanded: $showInjected)
 
                         if showInjected {
                             ForEach(injectedBands) { band in
@@ -276,21 +305,6 @@ struct InjectModeView: View {
                 .padding(.vertical, 12)
             }
         }
-    }
-
-    private func sectionHeader(_ title: String, icon: String, count: Int,
-                               color: Color) -> some View {
-        HStack {
-            Label(title, systemImage: icon)
-                .font(.headline)
-                .foregroundStyle(color)
-            Spacer()
-            Text("\(count)")
-                .font(.subheadline.monospacedDigit())
-                .foregroundStyle(.secondary)
-        }
-        .padding(.horizontal, 6)
-        .padding(.top, 6)
     }
 
     private func bandRow(for band: InjectBand) -> some View {
@@ -344,7 +358,7 @@ struct InjectModeView: View {
 
     private var statusView: some View {
         ZStack {
-            SoteriaBackdrop()
+            SoteriaBackdrop(mode: .inject)
             ContentUnavailableView(
                 stateLabel,
                 systemImage: "antenna.radiowaves.left.and.right.slash",
@@ -355,7 +369,7 @@ struct InjectModeView: View {
 
     private var emptyView: some View {
         ZStack {
-            SoteriaBackdrop()
+            SoteriaBackdrop(mode: .inject)
             ContentUnavailableView(
                 "Searching for bands…",
                 systemImage: "dot.radiowaves.left.and.right",
@@ -457,7 +471,7 @@ private struct InjectBandRow: View, Equatable {
                     HStack(spacing: 4) {
                         Text("ID")
                             .foregroundStyle(.secondary)
-                            .fontWeight(isExpanded ? .bold : .regular)
+                            .fontWeight(.bold)
                         Text(serialNumber)
                     }
                     .font(.headline)
@@ -473,10 +487,13 @@ private struct InjectBandRow: View, Equatable {
             // CMD_BLINK from STANDBY/INJECT/ACTIVE). Hidden on unreachable
             // bands since the write would just sit in the queue forever.
             if band.isReachable {
+                // Same 36 pt glass circle as the Find page's bell (v1.4) —
+                // the two rows sit side by side across a mode flip, so a
+                // smaller bell here read as a different control.
                 Button(action: onPing) {
                     Image(systemName: "bell.fill")
-                        .font(.subheadline)
-                        .frame(width: 32, height: 32)
+                        .font(.title3)
+                        .frame(width: 36, height: 36)
                 }
                 .buttonStyle(.glass)
                 .buttonBorderShape(.circle)
@@ -500,8 +517,10 @@ private struct InjectBandRow: View, Equatable {
                 .foregroundStyle(SoteriaDesign.emergency)
                 .accessibilityLabel("Emergency mode")
         case .inject:
+            // Same size as the STBY badge — a smaller INJECT read as a
+            // different kind of label, not a sibling state.
             Text("INJECT")
-                .font(.caption.weight(.bold))
+                .font(.subheadline.weight(.bold))
                 .foregroundStyle(SoteriaDesign.normal)
                 .accessibilityLabel("Inject mode")
         case .standby, .unknown:
@@ -799,7 +818,9 @@ private struct InjectBandRow: View, Equatable {
         case .success(let at):
             return "Saved to band at \(Self.savedAtFormatter.string(from: at))"
         case .waking:
-            return "Waking the band — this takes up to 10 s while it's asleep."
+            // 12 s per attempt + automatic retries (v1.5.1) — be honest
+            // about the worst case so the operator doesn't re-tap mid-retry.
+            return "Waking the band — this can take up to a minute while it's asleep."
         case .cancelling:
             return "Returning band to standby…"
         case .resettingSOS:
@@ -884,11 +905,13 @@ private struct InjectBandRow: View, Equatable {
         }
     }
 
+    // v6.1 traffic-light thresholds (keep in sync with the Find BandRow):
+    // >50% green, 20–50% yellow, <20% red; grey when the band is lost.
     private func batteryIconColor(for pct: Int) -> Color {
         if !band.isReachable || band.isLost { return SoteriaDesign.unavailable }
-        if pct <= 20 { return .red }
-        if pct > 80 { return .green }
-        return .primary
+        if pct > 50 { return .green }
+        if pct >= 20 { return .yellow }
+        return .red
     }
 
     private var batteryTextColor: Color {

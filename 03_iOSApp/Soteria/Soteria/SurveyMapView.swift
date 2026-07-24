@@ -13,8 +13,10 @@ import SwiftUI
 import UIKit
 
 private enum SurveyMapStyle {
-    static let nodeRadius: CGFloat = 18       // smaller than the retired 26 pt mesh nodes
-    static let nodeBorder: CGFloat = 2.5
+    // 14 pt (v1.5, was 18): smaller "You"/person bubbles by user request —
+    // the map read as cluttered once several people were placed.
+    static let nodeRadius: CGFloat = 14
+    static let nodeBorder: CGFloat = 2
     static let glowOpacity: CGFloat = 0.30
     static let glowBlur: CGFloat = 8
     static let labelFont: CGFloat = 12
@@ -302,12 +304,25 @@ struct SurveyMapView: View {
     }
 
     var body: some View {
-        mapCanvas
-            .background { SoteriaBackdrop() }
-            .overlay(alignment: .top) { statusBar }
-            .overlay(alignment: .topTrailing) { sideControls }
-            .overlay(alignment: .bottom) { selectionCard }
-            .overlay { notLocalizedLayer }
+        // The canvas + backdrop bleed edge-to-edge (v1.5): the metric grid
+        // used to stop at the safe-area top/bottom while the glass controls
+        // floated over bare backdrop. The canvas now ignores the safe area
+        // (it draws behind the toolbar bubbles and the home-indicator zone);
+        // the control overlays live on a clear safe-area-sized sibling so
+        // their positions are unchanged. The scale bar keeps its old height
+        // via the bottom inset passed through to drawScaleBar.
+        GeometryReader { geo in
+            ZStack {
+                mapCanvas(bottomInset: geo.safeAreaInsets.bottom)
+                    .background { SoteriaBackdrop() }
+                    .ignoresSafeArea()
+                Color.clear
+                    .overlay(alignment: .top) { statusBar }
+                    .overlay(alignment: .topTrailing) { sideControls }
+                    .overlay(alignment: .bottom) { selectionCard }
+                    .overlay { notLocalizedLayer }
+            }
+        }
             .onAppear {
                 // Starts a fresh survey on first entry — or RESUMES a frozen
                 // one (restored from disk after a relaunch, or ended by a
@@ -430,25 +445,32 @@ struct SurveyMapView: View {
         }
     }
 
-    private var mapCanvas: some View {
+    private func mapCanvas(bottomInset: CGFloat) -> some View {
         GeometryReader { _ in
             TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { timeline in
                 Canvas { context, size in
                     let now = timeline.date
                     let byID = bandsByID
                     let visible = visibleEstimates(bandsByID: byID)
+                    // Solo mode (v1.5): with a person selected, only that
+                    // person draws (and the auto-fit frames just the pair).
+                    let drawn = soloEstimates(from: visible)
                     let dt = motion.step(at: now,
                                          targetPosition: survey.phonePosition,
                                          targetHeading: survey.phoneHeading ?? survey.phoneHeadingCompass,
                                          targetRotation: targetMapRotation)
+                    // Prune against ALL visible ids, not the solo subset —
+                    // hidden bands keep their display-blend state, so leaving
+                    // solo doesn't snap them from stale positions.
                     motion.prune(keeping: Set(visible.map(\.id)))
-                    updateFit(size: size, frameInterval: dt, visible: visible)
+                    updateFit(size: size, frameInterval: dt, visible: drawn)
                     drawGrid(context: context, size: size)
                     drawTrail(context: context)
                     drawEstimates(context: context, now: now, dt: dt,
-                                  visible: visible, bandsByID: byID)
+                                  visible: drawn, bandsByID: byID)
                     drawPhone(context: context)
-                    drawScaleBar(context: context, size: size)
+                    drawScaleBar(context: context, size: size,
+                                 bottomInset: bottomInset)
                 }
             }
             .contentShape(Rectangle())
@@ -499,10 +521,24 @@ struct SurveyMapView: View {
         viewport.hasFit = false
     }
 
+    /// Solo mode (v1.5): while a person is selected, everyone else hides
+    /// until the selection is cleared (tap empty map). Falls back to the
+    /// full set if the soloed person drops off the map (delocalized/reset) —
+    /// an empty map with people still placed would read as data loss.
+    private func soloEstimates(
+        from visible: [BandLocationEstimate]
+    ) -> [BandLocationEstimate] {
+        guard let sel = selectedID,
+              visible.contains(where: { $0.id == sel }) else { return visible }
+        return visible.filter { $0.id == sel }
+    }
+
     private func hitTest(_ screen: CGPoint) -> String? {
         let tolerance = max(SurveyMapStyle.nodeRadius * visualScale, 34)
         var best: (id: String, distance: CGFloat)?
-        for estimate in visibleEstimates {
+        // Only DRAWN people are tappable: in solo mode a tap where a hidden
+        // band sits must deselect (leave solo), not silently switch targets.
+        for estimate in soloEstimates(from: visibleEstimates) {
             // Hit-test the DRAWN position (display blend), not the raw target.
             let p = screenPoint(motion.displayedPosition(of: estimate.id,
                                                          fallback: estimate.position))
@@ -516,16 +552,43 @@ struct SurveyMapView: View {
 
     // MARK: - Drawing
 
+    /// The metric grid is drawn on the EAST/NORTH axes, not on the survey
+    /// frame's own x/y (v1.2.2). ARKit hands us an arbitrary world rotation,
+    /// so grid lines used to sit at whatever angle the session happened to
+    /// start at — visibly skewed even in north-up mode, where the whole point
+    /// is that up IS north. Rotating the grid into the compass frame makes
+    /// the lines run exactly north–south / east–west: dead vertical and
+    /// horizontal on screen in north-up, and still true bearings under the
+    /// rotated map in heading-up. Grid lines keep passing through the survey
+    /// origin (the rotation is about it), and with no compass fix yet
+    /// (`northAngle == nil`) `.pi / 2` makes the transform the identity — the
+    /// old survey-axis grid, unchanged.
     private func drawGrid(context: GraphicsContext, size: CGSize) {
         let s = viewport.fitScale * zoom
         guard s > 0.5 else { return }
         let candidates: [CGFloat] = [1, 2, 5, 10, 20, 50, 100]
         guard let spacing = candidates.first(where: { $0 * s >= 40 }) else { return }
+        // northAngle is the map-frame direction of true north in math
+        // convention, so n̂ = (cos, sin) and ê = n̂ turned 90° clockwise.
+        let north = survey.northAngle ?? .pi / 2
+        let cosN = cos(north), sinN = sin(north)
+        /// Survey metres → grid metres (x = easting, y = northing).
+        func toGrid(_ p: CGPoint) -> CGPoint {
+            CGPoint(x: p.x * sinN - p.y * cosN,
+                    y: p.x * cosN + p.y * sinN)
+        }
+        /// Grid metres → survey metres (the inverse rotation).
+        func toSurvey(_ g: CGPoint) -> CGPoint {
+            CGPoint(x: g.x * sinN + g.y * cosN,
+                    y: g.y * sinN - g.x * cosN)
+        }
+        // The visible region is convex, so the grid-space bounding box of its
+        // four corners covers it whatever the rotation.
         let corners = [
-            mapPoint(.zero),
-            mapPoint(CGPoint(x: size.width, y: 0)),
-            mapPoint(CGPoint(x: 0, y: size.height)),
-            mapPoint(CGPoint(x: size.width, y: size.height))
+            toGrid(mapPoint(.zero)),
+            toGrid(mapPoint(CGPoint(x: size.width, y: 0))),
+            toGrid(mapPoint(CGPoint(x: 0, y: size.height))),
+            toGrid(mapPoint(CGPoint(x: size.width, y: size.height)))
         ]
         let minX = corners.map(\.x).min() ?? 0
         let maxX = corners.map(\.x).max() ?? 0
@@ -535,8 +598,8 @@ struct SurveyMapView: View {
         var x = (minX / spacing).rounded(.down) * spacing
         while x <= maxX {
             var path = Path()
-            path.move(to: screenPoint(CGPoint(x: x, y: minY)))
-            path.addLine(to: screenPoint(CGPoint(x: x, y: maxY)))
+            path.move(to: screenPoint(toSurvey(CGPoint(x: x, y: minY))))
+            path.addLine(to: screenPoint(toSurvey(CGPoint(x: x, y: maxY))))
             context.stroke(path, with: .color(color),
                            lineWidth: max(0.35, 0.5 * visualScale))
             x += spacing
@@ -544,8 +607,8 @@ struct SurveyMapView: View {
         var y = (minY / spacing).rounded(.down) * spacing
         while y <= maxY {
             var path = Path()
-            path.move(to: screenPoint(CGPoint(x: minX, y: y)))
-            path.addLine(to: screenPoint(CGPoint(x: maxX, y: y)))
+            path.move(to: screenPoint(toSurvey(CGPoint(x: minX, y: y))))
+            path.addLine(to: screenPoint(toSurvey(CGPoint(x: maxX, y: y))))
             context.stroke(path, with: .color(color),
                            lineWidth: max(0.35, 0.5 * visualScale))
             y += spacing
@@ -600,10 +663,13 @@ struct SurveyMapView: View {
             context.drawLayer { layer in
                 layer.translateBy(x: center.x, y: center.y)
                 layer.rotate(by: .radians(-(display.orientation + motion.mapRotation)))
+                // Faint on purpose (v1.5, was 0.13 fill / 0.65 stroke): the
+                // ellipse is context, not a target — at the old alphas a few
+                // overlapping ±10 m ellipses painted the map solid red.
                 let rect = CGRect(x: -rx, y: -ry, width: rx * 2, height: ry * 2)
-                layer.fill(Path(ellipseIn: rect), with: .color(color.opacity(0.13)))
+                layer.fill(Path(ellipseIn: rect), with: .color(color.opacity(0.06)))
                 layer.stroke(Path(ellipseIn: rect),
-                             with: .color(color.opacity(0.65)),
+                             with: .color(color.opacity(0.32)),
                              lineWidth: max(0.7, 1.3 * symbolScale))
             }
 
@@ -639,7 +705,7 @@ struct SurveyMapView: View {
                 context.draw(context.resolve(timer), at: center)
             } else {
                 let icon = Text(Image(systemName: "person.fill"))
-                    .font(.system(size: 14 * symbolScale, weight: .semibold))
+                    .font(.system(size: 12 * symbolScale, weight: .semibold))
                     .foregroundStyle(.white)
                 context.draw(context.resolve(icon), at: center)
             }
@@ -654,13 +720,38 @@ struct SurveyMapView: View {
                          anchor: .top)
 
             if symbolScale >= 0.65 {
-                let detail = Text("±\(Int(estimate.confidenceRadius.rounded())) m")
-                    .font(.system(size: 9 * symbolScale, design: .monospaced))
-                    .foregroundStyle(Color(.secondaryLabel))
-                context.draw(context.resolve(detail),
+                // Detail lines under the bubble, stacked + color-coded (v1.5,
+                // was one small secondary-grey line): the ± search radius in
+                // the primary label colour, and — multi-floor surveys only
+                // (v1.3) — the floor offset on its OWN line in blue
+                // (operational emphasis per the palette) when the solver's
+                // floor hypothesis differs from the storey the operator is
+                // standing on right now. The map is a floor plan; without the
+                // tag "2 m away" silently reads as "on THIS floor".
+                let radiusLine = Text("±\(Int(estimate.confidenceRadius.rounded())) m")
+                    .font(.system(size: 10 * symbolScale, weight: .semibold,
+                                  design: .monospaced))
+                    .foregroundStyle(disconnected ? Color(.secondaryLabel)
+                                                  : Color(.label))
+                context.draw(context.resolve(radiusLine),
                              at: CGPoint(x: center.x,
                                          y: center.y + nodeRadius + 19 * symbolScale),
                              anchor: .top)
+                if let levelZ = estimate.levelZ {
+                    let dz = levelZ - survey.phoneAltitude
+                    if abs(dz) > 1.5 {
+                        let floorLine = Text(String(format: "%@ %.0f m",
+                                                    dz > 0 ? "▲" : "▼", abs(dz)))
+                            .font(.system(size: 10 * symbolScale, weight: .semibold,
+                                          design: .monospaced))
+                            .foregroundStyle(disconnected ? Color(.secondaryLabel)
+                                                          : SoteriaDesign.normal)
+                        context.draw(context.resolve(floorLine),
+                                     at: CGPoint(x: center.x,
+                                                 y: center.y + nodeRadius + 32 * symbolScale),
+                                     anchor: .top)
+                    }
+                }
             }
         }
     }
@@ -672,7 +763,7 @@ struct SurveyMapView: View {
             let a = -(heading + motion.mapRotation)
             var wedge = Path()
             wedge.move(to: p)
-            wedge.addArc(center: p, radius: 30 * scale,
+            wedge.addArc(center: p, radius: 26 * scale,
                          startAngle: .radians(a - 0.45),
                          endAngle: .radians(a + 0.45), clockwise: false)
             wedge.closeSubpath()
@@ -690,7 +781,7 @@ struct SurveyMapView: View {
         context.stroke(disc, with: .color(.white),
                        lineWidth: SurveyMapStyle.nodeBorder * scale)
         let icon = Text(Image(systemName: "iphone"))
-            .font(.system(size: 14 * scale, weight: .medium))
+            .font(.system(size: 12 * scale, weight: .medium))
             .foregroundStyle(.white)
         context.draw(context.resolve(icon), at: p)
         let label = Text("You")
@@ -702,14 +793,18 @@ struct SurveyMapView: View {
                      anchor: .top)
     }
 
-    private func drawScaleBar(context: GraphicsContext, size: CGSize) {
+    private func drawScaleBar(context: GraphicsContext, size: CGSize,
+                              bottomInset: CGFloat) {
         let s = viewport.fitScale * zoom
         let candidates: [CGFloat] = [1, 2, 5, 10, 20, 50, 100]
         guard let len = candidates.last(where: { $0 * s <= 140 }) ?? candidates.first,
               len * s >= 20 else { return }
         let w = len * s
         let x0: CGFloat = 16
-        let y0 = size.height - 78
+        // The canvas is full-bleed since v1.5; subtracting the bottom safe
+        // inset keeps the bar exactly where it sat above the Not Localized
+        // button when the canvas ended at the safe area.
+        let y0 = size.height - 78 - bottomInset
         var path = Path()
         path.move(to: CGPoint(x: x0, y: y0))
         path.addLine(to: CGPoint(x: x0 + w, y: y0))

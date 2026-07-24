@@ -107,8 +107,13 @@ final class InjectScanner: NSObject, ObservableObject {
     // Cap on how long one queued GATT op may block the serial queue. iOS never
     // times out a pending connect on its own, so without this a connect to a
     // band that slipped out of range would wedge the queue forever — every
-    // later op on any band queues behind it.
-    private static let opTimeout: TimeInterval = 6
+    // later op on any band queues behind it. 12 s (v1.5.1, was 6): a connect
+    // can only begin on a RECEIVED advert, and Start Injection targets
+    // STANDBY bands advertising every ~3 s — 6 s was barely two chances, and
+    // healthy in-range bands timed out with "Band didn't respond" often
+    // enough to be reported as a bug. (The Find scanner keeps 6 s: its ops
+    // target fast-adv ACTIVE bands.)
+    private static let opTimeout: TimeInterval = 12
     // How long to wait for a cancelled connection's didDisconnect before
     // force-advancing anyway (iOS doesn't guarantee the callback).
     private static let teardownGrace: TimeInterval = 1.5
@@ -147,6 +152,13 @@ final class InjectScanner: NSObject, ObservableObject {
         let payload: Data
         let statusOnStart:    InjectionStatus?   // nil = don't touch status
         let statusOnSuccess:  InjectionStatus?
+        // Transient-failure attempts left (v1.5.1). Status-tracked ops that
+        // hit a timeout / failed connect / mid-op disconnect re-enqueue
+        // themselves at the BACK of the queue instead of failing outright —
+        // a bulk action (resetting a whole SOS fleet band by band) works
+        // through every request until done, rather than permanently dropping
+        // whichever bands hit a busy radio moment. See shouldRetry.
+        var attemptsLeft: Int = 3
     }
     private var opQueue: [PendingOp] = []
     private var inflight: PendingOp?
@@ -574,7 +586,8 @@ final class InjectScanner: NSObject, ObservableObject {
                 self.advanceQueue()
             } else {
                 self.finishInflight(success: false,
-                                    reason: "Band didn't respond — is it still in range?")
+                                    reason: "Band didn't respond — is it still in range?",
+                                    retryable: true)
             }
         }
     }
@@ -584,11 +597,23 @@ final class InjectScanner: NSObject, ObservableObject {
     // disconnected. This guarantees at most ONE live connection/op at a time —
     // late callbacks from a torn-down connection can never be attributed to
     // the next op.
-    fileprivate func finishInflight(success: Bool, reason: String? = nil) {
+    fileprivate func finishInflight(success: Bool, reason: String? = nil,
+                                    retryable: Bool = false) {
         guard let op = inflight else { return }
         let id = op.peripheral.identifier
 
-        if success, op.characteristic == Self.identityCharUUID {
+        if !success, retryable, shouldRetry(op) {
+            // Transient failure with attempts left and the band still in a
+            // state the op applies to: silently re-enqueue at the BACK of the
+            // queue (other bands get their turn first) and keep the
+            // transitional status — the row's spinner keeps running instead
+            // of surfacing a failure the operator would have to re-confirm
+            // per band. Identity bookkeeping (expectedIdentityAfterWrite)
+            // deliberately stays armed for the retry.
+            var again = op
+            again.attemptsLeft -= 1
+            opQueue.append(again)
+        } else if success, op.characteristic == Self.identityCharUUID {
             // Both firmware targets leave/return to STANDBY only after their
             // persistent identity transaction succeeds. The advertised
             // id-present bit distinguishes an inject/update from a clear.
@@ -624,6 +649,27 @@ final class InjectScanner: NSObject, ObservableObject {
             return
         }
         advanceQueue()
+    }
+
+    /// A transient failure is worth retrying only while attempts remain, the
+    /// band is still reachable, and its advertised state still matches what
+    /// the op wants to change — a reset whose band already broadcasts STANDBY
+    /// has nothing left to do (ingest() cleared its spinner on the state
+    /// flip), and retrying it would only burn queue time. GATT-level errors
+    /// (write not permitted, characteristic missing) are NOT retryable — they
+    /// fail identically every attempt and their messages tell the user what
+    /// to actually do. Pings (no status track) never retry: a blink arriving
+    /// half a minute after the tap would be attributed to the wrong band.
+    private func shouldRetry(_ op: PendingOp) -> Bool {
+        guard op.attemptsLeft > 1,
+              let band = bandsByID[op.peripheral.identifier],
+              band.isReachable else { return false }
+        switch op.statusOnStart {
+        case .resettingSOS:         return band.state == .active
+        case .waking:               return band.state == .standby || band.state == .unknown
+        case .cancelling, .sending: return band.state == .inject
+        default:                    return false
+        }
     }
 
     private func armIdentityConfirmation(for id: UUID, expected: Bool) {
@@ -775,7 +821,8 @@ extension InjectScanner: CBCentralManagerDelegate {
             // one op's identity payload on the other op's band.
             guard self.inflight?.peripheral.identifier == peripheral.identifier else { return }
             self.finishInflight(success: false,
-                                reason: error?.localizedDescription ?? "Connect failed")
+                                reason: error?.localizedDescription ?? "Connect failed",
+                                retryable: true)
         }
     }
 
@@ -795,7 +842,8 @@ extension InjectScanner: CBCentralManagerDelegate {
                 // the failure so the row doesn't sit on "Injecting…" forever
                 // with its buttons disabled.
                 self.finishInflight(success: false,
-                                    reason: error?.localizedDescription ?? "Band disconnected before the write completed")
+                                    reason: error?.localizedDescription ?? "Band disconnected before the write completed",
+                                    retryable: true)
             }
         }
     }

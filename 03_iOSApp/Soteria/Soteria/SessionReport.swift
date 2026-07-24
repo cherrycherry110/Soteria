@@ -186,6 +186,12 @@ enum SessionReport {
             } else {
                 md += " (\(e.sampleCount) samples)"
             }
+            if let levelZ = e.levelZ {
+                // Multi-floor survey: the solver's floor hypothesis. Meters,
+                // not "floors" — storey heights vary and the report must not
+                // guess.
+                md += String(format: " · level ≈ %+.1f m above the survey origin", levelZ)
+            }
             if e.isAmbiguous {
                 md += " ⚠️ ambiguous — a mirrored position fits the data too"
             }

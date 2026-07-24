@@ -22,16 +22,23 @@ measurably regress on real walks replayed causally.
   dominant-lobe-by-mass, engine-side lobe hysteresis emulation, 0.25 m coarse-to-fine refine,
   boundary expansion present but DISABLED via threshold 99) against the v4.3 pipeline.
   Historical v4.3-vs-v4.4 comparison.
-- `v45_validate.py` — **the current regression baseline.** Replays the v4.5 scoring (P0
-  physical cap −45 dBm) against v4.4 on all four logs, computes real accuracy against the
-  peak-vantage pseudo-truth on the two free-field logs, and simulates the v4.5 movement
-  detector (mean-abs statistic, maturity gates, hint machinery) at the app's real solve
-  cadence. Its docstring records the v4.5 rejected-ideas list (always-on peak anchor,
-  peak-based lobe selection, frozen detector reference) with the evidence.
+- `v45_validate.py` — the v4.5 regression baseline (P0 physical cap −45 dBm vs v4.4 on the
+  four 2026-07-13 logs, peak-vantage accuracy, movement-detector sim). Its docstring records
+  the v4.5 rejected-ideas list (always-on peak anchor, peak-based lobe selection, frozen
+  detector reference) with the evidence. Superseded as config of record by
+  `multifloor_validate.py`; kept as the single-level historical comparison.
+- `multifloor_validate.py` — **the current regression baseline.** Validates the v1.3
+  multi-floor level model (altitude dwell-clustering into walk levels, per-level intercepts
+  with pooled slope, band-floor hypothesis with the vertical offset in the distance,
+  level-aware movement detector) on the 2026-07-24 two-floor log, proves the movement
+  machinery stops false-ADOPTing on floor changes while still catching the real 1536 move,
+  and verifies the single-level path is bit-identical to v4.5 on all four 2026-07-13 logs
+  (part D must print 0.000000). Its docstring carries the per-band slab-attenuation
+  measurements (10–17 dB/storey) and the B1-vs-B2 variant evidence.
 - `analyze1347.py` — per-board diagnostics of the 1347 log (packet rates, RSSI distributions,
   fitted P0/n, solve stability). Source of the "ESP32-C3 super mini receives 10–20 dB quieter
   than nRF52840" finding.
-- `FieldLogs/` — the four ground-truthing walks (canonical, durable copies; originals were
+- `FieldLogs/` — the five ground-truthing walks (canonical, durable copies; originals were
   AirDrops in `~/Downloads/`):
   - `Soteria-SurveyLog_2026-07-13_1325.jsonl` — 162 s / 63 m / 4 bands. The v4.3 tuning log
     (identifiability-ridge diagnosis, nPriorWeight 8→24).
@@ -47,6 +54,12 @@ measurably regress on real walks replayed causally.
     line ~10–23 m apart, walked mostly along the line. The four peak vantages are collinear
     to 0.0–0.4 m — the best ground truth we have. The log that quantified the ridge failure
     (759F06: 22.1 m error at 83/89 solves ambiguous) and motivated the P0 cap.
+  - `Soteria-SurveyLog_2026-07-24_1601.jsonl` — 205 s / 4 bands, **TWO FLOORS** (1DC29A +
+    7449FB lower, 759F06 + F9B86B upper; phone lower floor until t≈70, then upstairs,
+    z≈3.15 m — ARKit's altitude trace is clean to centimeters). Slab attenuation measured
+    at 10–17 dB/storey. The log that exposed the level-blind solver false-ADOPTing a "move"
+    on a floor change (`moved-confirmed 9.0 m` at t=124.7 with no band moved) and motivated
+    the v1.3 multi-floor level model.
 
 ## Running
 
@@ -73,7 +86,9 @@ chokes on.
   `SurveyEngine`'s stationary-merge sampling. `hold`/`no-pose` rows are ignored.
 - Solver constants mirror `BandLocator`: σ_rssi 6 dB, effective-N cap 30, nPriorWeight 24
   (`lam`), n clamped [1.5, 5], 25 m grid margin, ≤96 cells/side (1 m coarse floor), 160-sample
-  stride cap, d floor 0.7 m.
+  stride cap, d floor 0.7 m. Since v1.3 also: level clustering (0.5 m bins, ±0.8 m claim,
+  min 6 samples/level, 1.6 m separation), per-level intercepts with pooled slope, P0 cap on
+  the loudest level, floor hypotheses = the level centers.
 - Solve timestamps are taken from the log's own `solve` rows (every other one, for runtime), so
   the replay evaluates at the same buffer states the app did.
 - `metrics()` are **self-consistency** measures (no ground truth): `conv50` (mean distance of

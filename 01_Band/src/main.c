@@ -167,7 +167,7 @@ typedef enum { BAND_STANDBY = 0, BAND_ACTIVE = 1, BAND_INJECT = 2 } band_state_t
 static volatile band_state_t band_state    = BAND_STANDBY;
 static band_state_t          applied_state = (band_state_t)0xFF;   // force first apply
 
-#define INJECT_TIMEOUT_MS  (5UL * 60UL * 1000UL)
+#define INJECT_TIMEOUT_MS  (10UL * 60UL * 1000UL)
 static uint32_t inject_entered_ms = 0;
 static volatile uint32_t blink_until_ms = 0;   // set by GATT/serial, read by led_update
 
@@ -202,7 +202,8 @@ static bool g_hide_uuid = false;
 
 #define MFR_BPM_MALFUNCTION 0xFF
 #define MFR_BEAT_AGE_NONE   0xFF
-#define MFR_BATTERY_TEST    54     // hardcoded until an ADC divider is wired
+#define MFR_BATTERY_TEST    54     // compile-time default; randomized per boot
+                                   // in app_main until an ADC divider is wired
 
 static uint8_t mfr_data[MFR_LEN] = {
     0xFF, 0xFF, 'B', 'A', 'N', 'D',
@@ -1595,6 +1596,10 @@ void app_main(void)
 
     my_id[0] = mac[3]; my_id[1] = mac[4]; my_id[2] = mac[5];   // == name suffix
     boot_id  = (uint8_t)(esp_random() % 255) + 1;              // 1..255
+    // Battery placeholder (no ADC divider yet): a per-boot random 20..100 so a
+    // test fleet doesn't show a wall of identical 54s; exercises the app's
+    // green/yellow thresholds without ever faking the <20 % red alarm.
+    mfr_data[MFR_OFFSET_BATTERY]  = (uint8_t)(20 + (esp_random() % 81));
     mfr_data[MFR_OFFSET_ORIG + 0] = my_id[0];
     mfr_data[MFR_OFFSET_ORIG + 1] = my_id[1];
     mfr_data[MFR_OFFSET_ORIG + 2] = my_id[2];

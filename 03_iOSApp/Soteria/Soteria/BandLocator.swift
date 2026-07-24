@@ -12,6 +12,15 @@
 //  model  rssi = P0 − 10·n·log10(d)  with the offset P0 AND the exponent n as
 //  per-band unknowns. Attenuation bias lands in P0 and largely cancels.
 //
+//  Multi-floor (v1.3): the P0 trick only cancels attenuation that is CONSTANT
+//  over the walk — an operator changing floors makes the slab attenuation
+//  (measured 10–17 dB per storey on the 2026-07-24 field log) flip mid-survey,
+//  which the 2-D fit misread as "the band moved". So the walk's altitudes are
+//  clustered into discrete levels, each level gets its own intercept (the slab
+//  loss lands there and cancels the same way P0 does), the slope stays pooled,
+//  and a small set of band-floor hypotheses puts the vertical offset into the
+//  distance — the winner also names the victim's floor for the operator.
+//
 //  Method: a plain grid posterior instead of iterative least-squares. For
 //  every candidate cell (x, y) the best-fit (P0, n) has a CLOSED FORM (the
 //  model is linear in them once the position is fixed — ordinary regression
@@ -36,7 +45,26 @@ import CoreGraphics
 nonisolated struct LocatorSample: Codable {
     let x: CGFloat
     let y: CGFloat
+    /// Phone altitude above the survey origin (AR frame, meters). Drives the
+    /// multi-floor level model (v1.3); 0 on flat single-floor walks keeps
+    /// every code path identical to the historical 2-D solver.
+    let z: CGFloat
     let rssi: CGFloat      // dBm (negative)
+
+    init(x: CGFloat, y: CGFloat, z: CGFloat, rssi: CGFloat) {
+        self.x = x; self.y = y; self.z = z; self.rssi = rssi
+    }
+
+    /// Backward-compatible decode: persisted sessions from before v1.3 have
+    /// no `z` — restore them as flat (z 0), which is exactly how the solver
+    /// treated them when they were recorded.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        x = try c.decode(CGFloat.self, forKey: .x)
+        y = try c.decode(CGFloat.self, forKey: .y)
+        z = try c.decodeIfPresent(CGFloat.self, forKey: .z) ?? 0
+        rssi = try c.decode(CGFloat.self, forKey: .rssi)
+    }
 }
 
 /// Where the solver thinks one band is, and how sure it is.
@@ -62,6 +90,12 @@ nonisolated struct BandLocationEstimate: Identifiable, Equatable, Codable {
     /// a single marker would otherwise sit at the global posterior mean,
     /// which with two lobes lands BETWEEN them, exactly where the band isn't.
     var secondaryPosition: CGPoint? = nil
+    /// Multi-floor surveys only (v1.3): the walk level (altitude above the
+    /// survey origin, meters) the solver's floor hypothesis picked as the
+    /// band's own — the least-attenuated level. nil on single-level surveys
+    /// and mesh placements. On the 2026-07-24 two-floor log the hypothesis
+    /// matched the known floor for all four bands.
+    var levelZ: CGFloat? = nil
 
     /// Scale from 1-σ axes to the 95 % probability ellipse. In 2-D a 1-σ
     /// ellipse covers only ~39 % of the mass (not 68 % — that's the 1-D
@@ -174,14 +208,40 @@ nonisolated enum BandLocator {
         let cols = Int((x1 - x0) / cell) + 1
         let rows = Int((y1 - y0) / cell) + 1
 
-        let meanR = samples.reduce(CGFloat(0)) { $0 + $1.rssi } / n
         let nEff = min(1, effectiveNCap / n)
 
+        // Multi-floor awareness (v1.3): cluster the walk's altitudes into
+        // discrete LEVELS. One level (every log before 2026-07-24, and any
+        // flat walk) reproduces the historical 2-D solver bit for bit. With
+        // several levels the model gains (a) a free intercept per level —
+        // the floor-slab attenuation (measured 10–17 dB on the two-floor
+        // field log) lands there instead of corrupting the position, exactly
+        // like the P0 trick cancels constant rubble attenuation — and (b) a
+        // discrete band-floor HYPOTHESIS: distance uses the vertical offset
+        // to the hypothesised floor, and the best-scoring hypothesis wins
+        // (and names the victim's floor). Without this, a floor change
+        // mid-survey read as "the band moved": the level-blind fit's
+        // residuals blew past the movement detector and falsely ADOPTED a
+        // 9 m-off recent fix on the 2026-07-24 log.
+        let (centers, levels) = clusterLevels(samples.map(\.z))
+        let hypotheses: [CGFloat?] = centers.count > 1 ? centers : [nil]
+
         // Pass 1: per-cell penalty = scaled SSE of the best closed-form
-        // (P0, n) fit at that cell.
-        let (penalties, minPenalty, bestIdx) = penaltySurface(
-            samples: samples, meanR: meanR, nEff: nEff,
-            x0: x0, y0: y0, cell: cell, cols: cols, rows: rows)
+        // (P0 per level, pooled n) fit at that cell; best floor hypothesis
+        // wins by minimum penalty.
+        var penalties: [CGFloat] = []
+        var minPenalty = CGFloat.greatestFiniteMagnitude
+        var bestIdx = 0
+        var hypZ: CGFloat?
+        for hyp in hypotheses {
+            let (p, mp, bi) = penaltySurface(
+                samples: samples, levels: levels, levelCount: centers.count,
+                hypZ: hyp, nEff: nEff,
+                x0: x0, y0: y0, cell: cell, cols: cols, rows: rows)
+            if mp < minPenalty {
+                penalties = p; minPenalty = mp; bestIdx = bi; hypZ = hyp
+            }
+        }
         let bx = x0 + CGFloat(bestIdx % cols) * cell
         let by = y0 + CGFloat(bestIdx / cols) * cell
 
@@ -274,7 +334,8 @@ nonisolated enum BandLocator {
             let fx0 = stats.mx - span, fy0 = stats.my - span
             let fcols = Int(span * 2 / fcell) + 1
             let (fpen, fmin, fbestIdx) = penaltySurface(
-                samples: samples, meanR: meanR, nEff: nEff,
+                samples: samples, levels: levels, levelCount: centers.count,
+                hypZ: hypZ, nEff: nEff,
                 x0: fx0, y0: fy0, cell: fcell, cols: fcols, rows: fcols)
             let fine = lobeStats(penalties: fpen, minPenalty: fmin,
                                  x0: fx0, y0: fy0, cell: fcell, cols: fcols, rows: fcols,
@@ -293,9 +354,14 @@ nonisolated enum BandLocator {
         let l1 = max(0, tr / 2 + disc), l2 = max(0, tr / 2 - disc)
         let orientation = 0.5 * atan2(2 * stats.sxy, stats.sxx - stats.syy)
 
-        // The winning cell's actual (P0, n) fit — for the report fields and
-        // for the change detection below.
-        let (bestN, bestP0) = pathLossFit(samples: samples, meanR: meanR, at: fineBest)
+        // The winning cell's actual (P0 per level, n) fit — for the report
+        // fields and for the change detection below. The reported P0 is the
+        // LOUDEST level's intercept: the band's own floor, i.e. the physical
+        // P0 without slab attenuation.
+        let (bestN, p0Levels) = pathLossFit(samples: samples, levels: levels,
+                                            levelCount: centers.count,
+                                            hypZ: hypZ, at: fineBest)
+        let bestP0 = p0Levels.max() ?? p0Levels[0]
 
         // Change detection: a static band's newest residuals stay small in
         // MAGNITUDE; a band that moved leaves the stale fit mispredicting
@@ -303,14 +369,19 @@ nonisolated enum BandLocator {
         // rises even when the signed mean cancels (see the tuning note on
         // recentBiasThreshold; the signed form missed a real 16 m move
         // completely). Evaluated on the RAW newest samples (the fit's
-        // stride-thinning must not hide them).
+        // stride-thinning must not hide them), each predicted with ITS
+        // level's intercept — without that, changing floors mid-survey read
+        // as a fleet-wide move (the 2026-07-24 false-ADOPT failure).
         var recentMismatch = false
         let k = min(recentWindow, rawSamples.count / 3)
         if k >= 6, rawSamples.count >= recentMinSamples {
             var dev: CGFloat = 0
             for s in rawSamples.suffix(k) {
-                let d = max(0.7, hypot(s.x - fineBest.x, s.y - fineBest.y))
-                dev += abs(s.rssi - (bestP0 - bestN * 10 * log10(d)))
+                let level = nearestLevel(z: s.z, centers: centers)
+                let dz = hypZ.map { s.z - $0 } ?? 0
+                let dh = hypot(s.x - fineBest.x, s.y - fineBest.y)
+                let d = max(0.7, sqrt(dh * dh + dz * dz))
+                dev += abs(s.rssi - (p0Levels[level] - bestN * 10 * log10(d)))
             }
             recentMismatch = dev / CGFloat(k) > recentBiasThreshold
         }
@@ -327,8 +398,64 @@ nonisolated enum BandLocator {
             fittedPathLoss: bestN,
             fittedP0: bestP0,
             recentMismatch: recentMismatch,
-            secondaryPosition: secondary
+            secondaryPosition: secondary,
+            levelZ: centers.count > 1 ? hypZ : nil
         )
+    }
+
+    // MARK: Walk-level clustering (multi-floor)
+
+    /// Dwell-cluster the walk's altitudes into discrete LEVELS (floors).
+    /// Greedy: repeatedly take the densest 0.5 m altitude bin among
+    /// unclaimed samples, claim ±0.8 m around it, and accept its mean as a
+    /// level center when it holds ≥ `minLevelPop` samples and sits
+    /// ≥ `levelSeparation` from every accepted center (storeys are ≥ ~2.4 m
+    /// apart; ARKit z noise is centimeters). Leftovers — stairway
+    /// transitions, mostly — attach to the nearest center: their intercept
+    /// borrows the nearest floor's (a few dB off for a handful of samples)
+    /// while their GEOMETRY stays honest, because distance always uses the
+    /// sample's own z. A flat walk yields one level by construction.
+    static func clusterLevels(_ zs: [CGFloat]) -> (centers: [CGFloat], assign: [Int]) {
+        let minLevelPop = 6
+        let levelSeparation: CGFloat = 1.6
+        var centers: [CGFloat] = []
+        var unclaimed = [Bool](repeating: true, count: zs.count)
+        var remaining = zs.count
+        while remaining >= minLevelPop {
+            // Densest 0.5 m bin among unclaimed samples (ties → lowest bin,
+            // for determinism).
+            var counts: [Int: Int] = [:]
+            for (i, z) in zs.enumerated() where unclaimed[i] {
+                counts[Int((z / 0.5).rounded()), default: 0] += 1
+            }
+            guard let best = counts.max(by: {
+                $0.value != $1.value ? $0.value < $1.value : $0.key > $1.key
+            }) else { break }
+            let binZ = CGFloat(best.key) * 0.5
+            let near = zs.indices.filter { unclaimed[$0] && abs(zs[$0] - binZ) <= 0.8 }
+            guard near.count >= minLevelPop else { break }
+            let c = near.reduce(CGFloat(0)) { $0 + zs[$1] } / CGFloat(near.count)
+            if centers.allSatisfy({ abs(c - $0) >= levelSeparation }) {
+                centers.append(c)
+            }
+            for i in near { unclaimed[i] = false }
+            remaining -= near.count
+        }
+        if centers.isEmpty {
+            centers = [zs.sorted()[zs.count / 2]]
+        }
+        centers.sort()
+        let assign = zs.map { nearestLevel(z: $0, centers: centers) }
+        return (centers, assign)
+    }
+
+    private static func nearestLevel(z: CGFloat, centers: [CGFloat]) -> Int {
+        var best = 0
+        var bestD = CGFloat.greatestFiniteMagnitude
+        for (i, c) in centers.enumerated() where abs(z - c) < bestD {
+            bestD = abs(z - c); best = i
+        }
+        return best
     }
 
     /// Scaled penalty (−log-likelihood up to a constant) per grid cell: the
@@ -342,7 +469,17 @@ nonisolated enum BandLocator {
     /// convergence 1.6 → 2.4 m, jitter +17 %) with no gain anywhere. Scoring
     /// deviant-n cells at their own optimistic fit acts as a harsher,
     /// geometry-coupled regularizer. Empirical feature — keep it.
-    private static func penaltySurface(samples: [LocatorSample], meanR: CGFloat,
+    /// Level-aware since v1.3: each walk level gets its own intercept
+    /// (P0 + slab attenuation), the slope n is pooled across levels (exact
+    /// OLS with level fixed effects — the within transformation), and with
+    /// `hypZ` set the distance runs to the hypothesised band floor in 3-D.
+    /// With ONE level the arithmetic reduces exactly to the historical 2-D
+    /// regression (replay-verified bit-identical on all four 2026-07-13
+    /// field logs). The P0 cap applies to the LOUDEST level's intercept —
+    /// the band's own floor; attenuated floors sit legitimately lower.
+    private static func penaltySurface(samples: [LocatorSample],
+                                       levels: [Int], levelCount: Int,
+                                       hypZ: CGFloat?,
                                        nEff: CGFloat, x0: CGFloat, y0: CGFloat,
                                        cell: CGFloat, cols: Int, rows: Int)
         -> (penalties: [CGFloat], minPenalty: CGFloat, bestIdx: Int) {
@@ -351,44 +488,70 @@ nonisolated enum BandLocator {
         var minPenalty = CGFloat.greatestFiniteMagnitude
         var bestIdx = 0
         var logs = [CGFloat](repeating: 0, count: samples.count)
+        // Cell-independent: per-level population and mean RSSI.
+        var lvlN = [CGFloat](repeating: 0, count: levelCount)
+        var lvlMeanR = [CGFloat](repeating: 0, count: levelCount)
+        for (i, s) in samples.enumerated() {
+            lvlN[levels[i]] += 1
+            lvlMeanR[levels[i]] += s.rssi
+        }
+        for k in 0..<levelCount where lvlN[k] > 0 { lvlMeanR[k] /= lvlN[k] }
+        // Per-cell accumulators, allocated once and reset per cell.
+        var sumL = [CGFloat](repeating: 0, count: levelCount)
+        var sumLL = [CGFloat](repeating: 0, count: levelCount)
+        var sumLR = [CGFloat](repeating: 0, count: levelCount)
+        var p0s = [CGFloat](repeating: 0, count: levelCount)
         for row in 0..<rows {
             let cy = y0 + CGFloat(row) * cell
             for col in 0..<cols {
                 let cx = x0 + CGFloat(col) * cell
-                // Regression of rssi on L = 10·log10(distance): slope −n,
-                // intercept P0.
-                var sumL: CGFloat = 0, sumLL: CGFloat = 0, sumLR: CGFloat = 0
+                // Regression of rssi on L = 10·log10(distance): slope −n
+                // (pooled), intercept P0 per level.
+                for k in 0..<levelCount { sumL[k] = 0; sumLL[k] = 0; sumLR[k] = 0 }
                 for (i, s) in samples.enumerated() {
                     // Floor the distance: inside ~0.7 m the far-field model
-                    // breaks down and log10 would explode.
-                    let d = max(0.7, hypot(s.x - cx, s.y - cy))
+                    // breaks down and log10 would explode. The sample's own
+                    // altitude (not its level's) carries the geometry.
+                    let dz = hypZ.map { s.z - $0 } ?? 0
+                    let dh = hypot(s.x - cx, s.y - cy)
+                    let d = max(0.7, sqrt(dh * dh + dz * dz))
                     let L = 10 * log10(d)
                     logs[i] = L
-                    sumL += L; sumLL += L * L; sumLR += L * s.rssi
+                    let k = levels[i]
+                    sumL[k] += L; sumLL[k] += L * L; sumLR[k] += L * s.rssi
                 }
-                let meanL = sumL / n
-                let varL = sumLL / n - meanL * meanL
+                // Pooled within-level slope: level intercepts absorbed, so
+                // only how RSSI changes WITHIN each level constrains n.
+                var wCov: CGFloat = 0, wVar: CGFloat = 0
+                for k in 0..<levelCount where lvlN[k] > 0 {
+                    let meanLk = sumL[k] / lvlN[k]
+                    wCov += sumLR[k] - meanLk * lvlMeanR[k] * lvlN[k]
+                    wVar += sumLL[k] - meanLk * sumL[k]
+                }
                 // Degenerate geometry (all samples equidistant from this
                 // cell): slope unobservable — fall back to the prior n.
                 var fitN: CGFloat
-                if varL > 0.01 {
-                    let cov = sumLR / n - meanL * meanR
-                    fitN = -(cov / varL)
+                if wVar / n > 0.01 {
+                    fitN = -(wCov / wVar)
                 } else {
                     fitN = nPrior
                 }
                 fitN = min(nMax, max(nMin, fitN))
-                let p0 = meanR + fitN * meanL
+                var p0Max = -CGFloat.greatestFiniteMagnitude
+                for k in 0..<levelCount where lvlN[k] > 0 {
+                    p0s[k] = lvlMeanR[k] + fitN * sumL[k] / lvlN[k]
+                    p0Max = max(p0Max, p0s[k])
+                }
                 var sse: CGFloat = 0
                 for (i, s) in samples.enumerated() {
-                    let e = s.rssi - (p0 - fitN * logs[i])
+                    let e = s.rssi - (p0s[levels[i]] - fitN * logs[i])
                     sse += e * e
                 }
                 sse += nPriorWeight * (fitN - nPrior) * (fitN - nPrior)
                 // One-sided physical bound: a fit that claims the band is
                 // LOUDER than free space at 1 m is explaining geometry with
                 // impossible physics (the hot end of the P0/n ridge).
-                let p0Excess = max(0, p0 - p0Cap)
+                let p0Excess = max(0, p0Max - p0Cap)
                 sse += p0CapWeight * p0Excess * p0Excess
                 let penalty = sse * nEff / (2 * rssiSigma * rssiSigma)
                 let idx = row * cols + col
@@ -440,22 +603,42 @@ nonisolated enum BandLocator {
         return (mx, my, sxx / wSum, syy / wSum, sxy / wSum, wSum)
     }
 
-    /// Closed-form (n, P0) fit with the band pinned at one position.
-    private static func pathLossFit(samples: [LocatorSample], meanR: CGFloat,
-                                    at p: CGPoint) -> (n: CGFloat, p0: CGFloat) {
+    /// Closed-form (n, P0 per level) fit with the band pinned at one
+    /// position — same level-aware regression as `penaltySurface`.
+    private static func pathLossFit(samples: [LocatorSample],
+                                    levels: [Int], levelCount: Int,
+                                    hypZ: CGFloat?,
+                                    at p: CGPoint) -> (n: CGFloat, p0Levels: [CGFloat]) {
         let n = CGFloat(samples.count)
-        var sumL: CGFloat = 0, sumLL: CGFloat = 0, sumLR: CGFloat = 0
-        for s in samples {
-            let L = 10 * log10(max(0.7, hypot(s.x - p.x, s.y - p.y)))
-            sumL += L; sumLL += L * L; sumLR += L * s.rssi
+        var lvlN = [CGFloat](repeating: 0, count: levelCount)
+        var lvlMeanR = [CGFloat](repeating: 0, count: levelCount)
+        var sumL = [CGFloat](repeating: 0, count: levelCount)
+        var sumLL = [CGFloat](repeating: 0, count: levelCount)
+        var sumLR = [CGFloat](repeating: 0, count: levelCount)
+        for (i, s) in samples.enumerated() {
+            let dz = hypZ.map { s.z - $0 } ?? 0
+            let dh = hypot(s.x - p.x, s.y - p.y)
+            let L = 10 * log10(max(0.7, sqrt(dh * dh + dz * dz)))
+            let k = levels[i]
+            lvlN[k] += 1; lvlMeanR[k] += s.rssi
+            sumL[k] += L; sumLL[k] += L * L; sumLR[k] += L * s.rssi
         }
-        let meanL = sumL / n
-        let varL = sumLL / n - meanL * meanL
+        for k in 0..<levelCount where lvlN[k] > 0 { lvlMeanR[k] /= lvlN[k] }
+        var wCov: CGFloat = 0, wVar: CGFloat = 0
+        for k in 0..<levelCount where lvlN[k] > 0 {
+            let meanLk = sumL[k] / lvlN[k]
+            wCov += sumLR[k] - meanLk * lvlMeanR[k] * lvlN[k]
+            wVar += sumLL[k] - meanLk * sumL[k]
+        }
         var bestN = nPrior
-        if varL > 0.01 {
-            bestN = min(nMax, max(nMin, -((sumLR / n - meanL * meanR) / varL)))
+        if wVar / n > 0.01 {
+            bestN = min(nMax, max(nMin, -(wCov / wVar)))
         }
-        return (bestN, meanR + bestN * meanL)
+        var p0s = [CGFloat](repeating: 0, count: levelCount)
+        for k in 0..<levelCount where lvlN[k] > 0 {
+            p0s[k] = lvlMeanR[k] + bestN * sumL[k] / lvlN[k]
+        }
+        return (bestN, p0s)
     }
 
     // MARK: Mesh-assisted placement

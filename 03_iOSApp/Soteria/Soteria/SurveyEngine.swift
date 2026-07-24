@@ -159,7 +159,11 @@ final class SurveyEngine: NSObject, ObservableObject {
     // walking speed the poll gap alone misplaces a sample by up to ~0.15 m,
     // the same order as the sample spacing.
     private var poseHistory: [(t: TimeInterval, pos: CGPoint)] = []
-    private var phoneAltitude: CGFloat = 0    // AR height above session origin (log-only)
+    // AR height above the session origin. Feeds the solver's multi-floor
+    // level model (via LocatorSample.z since v1.3) and the map's ▲/▼ floor
+    // badge; read by the 60 Hz canvas like peakOnTrail, hence private(set)
+    // rather than @Published.
+    private(set) var phoneAltitude: CGFloat = 0
     private var phonePitch: CGFloat = 0       // camera look pitch, rad (log-only)
     private var frameBrokeAt: Date?           // last ARKit frame-jump reset
 
@@ -173,9 +177,15 @@ final class SurveyEngine: NSObject, ObservableObject {
     // the operator walked while the survey was frozen — the movement-confirm
     // machinery corrects band fixes if that ever matters. Until the anchor is
     // known, pose intake stays gated (samples log as "no-pose").
-    private var frameAnchor: (rotation: CGFloat, offset: CGPoint)?
+    // zOffset keeps ALTITUDE continuous across the re-anchor too (v1.3):
+    // the new AR frame's y restarts near 0 wherever the operator resumes,
+    // so without it a resumed multi-floor survey would see the same storey
+    // at two different z's and split it into two solver levels. Same
+    // "reopens roughly where they closed" assumption x/y already make.
+    private var frameAnchor: (rotation: CGFloat, offset: CGPoint, zOffset: CGFloat)?
     private var awaitingAnchor = false
     private var pendingARPose: CGPoint?
+    private var pendingARAltitude: CGFloat?
     private var pendingARHeading: CGFloat?
     // Staleness gate for the anchor derivation: the staged AR heading is only
     // refreshed while the camera is not pitched down, so an old one can
@@ -385,6 +395,7 @@ final class SurveyEngine: NSObject, ObservableObject {
         frameBrokeAt = nil
         frameAnchor = nil
         pendingARPose = nil
+        pendingARAltitude = nil
         pendingARHeading = nil
         pendingARHeadingAt = nil
         // Only geometry needs an anchor — a log-only restore (recording
@@ -416,7 +427,10 @@ final class SurveyEngine: NSObject, ObservableObject {
             rotation: rotation,
             offset: CGPoint(
                 x: phonePosition.x - (rawPos.x * cos(rotation) - rawPos.y * sin(rotation)),
-                y: phonePosition.y - (rawPos.x * sin(rotation) + rawPos.y * cos(rotation))))
+                y: phonePosition.y - (rawPos.x * sin(rotation) + rawPos.y * cos(rotation))),
+            // phoneAltitude still holds the RESTORED value here — intake was
+            // gated, so the fresh frame's raw y never overwrote it.
+            zOffset: phoneAltitude - (pendingARAltitude ?? 0))
         // Continue refining the old calibration rather than starting a fresh
         // filter fight against it.
         filteredNorthAngle = northAngle
@@ -444,6 +458,7 @@ final class SurveyEngine: NSObject, ObservableObject {
         filteredNorthAngle = nil
         frameAnchor = nil
         pendingARPose = nil
+        pendingARAltitude = nil
         pendingARHeading = nil
         pendingARHeadingAt = nil
         awaitingAnchor = false
@@ -498,6 +513,7 @@ final class SurveyEngine: NSObject, ObservableObject {
         frameAnchor = nil
         awaitingAnchor = false
         pendingARPose = nil
+        pendingARAltitude = nil
         pendingARHeading = nil
     }
 
@@ -568,9 +584,15 @@ final class SurveyEngine: NSObject, ObservableObject {
         // Map frame: x = AR world x, y = −(AR world z) — the horizontal
         // plane of the gravity-aligned session, "forward at start" up.
         var pos = CGPoint(x: CGFloat(t.columns.3.x), y: CGFloat(-t.columns.3.z))
-        // Height + camera pitch ride along into the debug log only (depth and
-        // body-shadowing analysis on replayed walks); the solver stays 2-D.
-        phoneAltitude = CGFloat(t.columns.3.y)
+        // Altitude feeds the solver's multi-floor level model (v1.3) as well
+        // as the log. While a resume anchor is pending, the restored value
+        // must survive (formResumeAnchor derives zOffset from it), so the
+        // fresh frame's raw y is only STAGED below; once anchored, zOffset
+        // maps it back into the old survey frame's altitude.
+        let rawAltitude = CGFloat(t.columns.3.y)
+        if !awaitingAnchor {
+            phoneAltitude = (frameAnchor?.zOffset ?? 0) + rawAltitude
+        }
         // The camera looks along its −z axis; project onto the map plane.
         let fx = CGFloat(-t.columns.2.x)
         let fy = CGFloat(t.columns.2.z)
@@ -616,6 +638,7 @@ final class SurveyEngine: NSObject, ObservableObject {
             // and heading at their restored values and only STAGE the raw
             // pose — the compass callback derives the frame anchor from it.
             pendingARPose = pos
+            pendingARAltitude = rawAltitude
             if let rawHeading {
                 pendingARHeading = rawHeading
                 pendingARHeadingAt = Date()
@@ -896,7 +919,10 @@ final class SurveyEngine: NSObject, ObservableObject {
             lastSampleAt[bandID] = now
             lastSampleWeight[bandID] = 1
             var buf = samples[bandID] ?? []
-            buf.append(LocatorSample(x: pos.x, y: pos.y, rssi: CGFloat(rssi)))
+            // The altitude rides along since v1.3 — the solver's multi-floor
+            // level model needs to know which storey each vantage was on.
+            buf.append(LocatorSample(x: pos.x, y: pos.y, z: phoneAltitude,
+                                     rssi: CGFloat(rssi)))
             if buf.count > 1200 {
                 // Halve the density of the oldest stretch — early-walk geometry
                 // stays represented without unbounded growth.
@@ -913,7 +939,7 @@ final class SurveyEngine: NSObject, ObservableObject {
             lastSampleAt[bandID] = now
             let w = min(Self.stationaryMergeCap, lastSampleWeight[bandID] ?? 1)
             let last = buf[buf.count - 1]
-            buf[buf.count - 1] = LocatorSample(x: last.x, y: last.y,
+            buf[buf.count - 1] = LocatorSample(x: last.x, y: last.y, z: last.z,
                                                rssi: (last.rssi * w + CGFloat(rssi)) / (w + 1))
             lastSampleWeight[bandID] = w + 1
             samples[bandID] = buf
@@ -1157,9 +1183,10 @@ final class SurveyEngine: NSObject, ObservableObject {
     private nonisolated static let sessionFile = "survey.json"
 
     // SurveySnapshot (the Codable mirror of a resumable survey) lives at
-    // FILE scope after the class: nested here, its synthesized Codable
-    // conformance would be MainActor-isolated, and the save queue below
-    // encodes/decodes it off the main actor by design.
+    // FILE scope after the class and is explicitly `nonisolated` — the save
+    // queue below encodes/decodes it off the main actor by design, and the
+    // project's default-MainActor isolation would otherwise hand its
+    // synthesized Codable conformance to the main actor.
 
     /// Single definition of "there is a survey worth keeping" — start()'s
     /// resume check and the save guard must never disagree, or a survey that
@@ -1183,6 +1210,7 @@ final class SurveyEngine: NSObject, ObservableObject {
         }
         let snapshot = SurveySnapshot(
             phonePosition: phonePosition,
+            phoneAltitude: phoneAltitude,
             northAngle: northAngle,
             originGPS: originGPS.map {
                 SurveySnapshot.GPSFix(lat: $0.coordinate.latitude,
@@ -1221,6 +1249,7 @@ final class SurveyEngine: NSObject, ObservableObject {
             return
         }
         phonePosition = s.phonePosition
+        phoneAltitude = s.phoneAltitude ?? 0
         northAngle = s.northAngle
         filteredNorthAngle = s.northAngle
         originGPS = s.originGPS.map {
@@ -1460,17 +1489,22 @@ extension SurveyEngine: CLLocationManagerDelegate {
 /// persisted: poseHistory (a restored history would trip the frame-jump
 /// detector against the new session's poses), per-band EMA/trend state
 /// (rebuilds within seconds), and the streak/hint machinery (describes
-/// moments, not state). At FILE scope, not nested in SurveyEngine: nesting
-/// would hand the synthesized Codable conformance the class's MainActor
-/// isolation, and the save queue encodes/decodes off the main actor.
-private struct SurveySnapshot: Codable {
-    struct GPSFix: Codable {
+/// moments, not state). Explicitly `nonisolated`: the save queue
+/// encodes/decodes off the main actor, and under the project's
+/// default-MainActor isolation (SWIFT_DEFAULT_ACTOR_ISOLATION) even a
+/// file-scope type gets a MainActor-isolated synthesized Codable
+/// conformance — file scope alone stopped being enough.
+private nonisolated struct SurveySnapshot: Codable {
+    nonisolated struct GPSFix: Codable {
         var lat: Double
         var lon: Double
         var hAcc: Double
         var at: Date
     }
     var phonePosition: CGPoint
+    // Optional: pre-v1.3 snapshots have no altitude — restore as 0 (their
+    // samples are all z 0 anyway, so the frames agree).
+    var phoneAltitude: CGFloat?
     var northAngle: CGFloat?
     var originGPS: GPSFix?
     var trail: [CGPoint]
