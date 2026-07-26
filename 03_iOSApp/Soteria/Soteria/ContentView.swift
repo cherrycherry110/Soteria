@@ -16,8 +16,8 @@ import UIKit
 enum BuildInfo {
     // Version counter reset 2026-07-18: ALPHA 6.2.1 → BETA 1.0 (user call).
     static let stage   = "BETA"
-    static let version = "1.6"
-    static let date    = "2026-07-24 17:02"
+    static let version = "1.11"
+    static let date    = "2026-07-26 17:59"
 }
 
 /// The two surfaces of the merged app. Find = the rescuer surface (band
@@ -419,39 +419,49 @@ struct ContentView: View {
         }
     }
 
-    /// Kick off a people-report export. Writing the file is milliseconds; the wait
-    /// the user perceives is iOS assembling the share sheet, which now happens
-    /// inside a visible sheet instead of behind a frozen screen.
+    /// Kick off a people-report export. The write + share-sheet construction
+    /// used to run synchronously in the SAME runloop turn as the isExporting
+    /// state change, so the toolbar's loading ring never reached the screen
+    /// and the tap looked ignored (v1.9 fix). Deferring one beat lets the
+    /// ring render and animate first; the sheet then presents over it.
     private func beginPeopleReportExport() {
         exportStatusText = "Preparing people report…"
         withAnimation { isExporting = true }
-        do {
-            // Survey estimates ride along whenever a survey ran this session
-            // (running or frozen) and actually placed someone.
-            let localized = survey.localizedEstimates
-            let surveyData: SurveyReportData? = localized.isEmpty
-                ? nil
-                : SurveyReportData(
-                    estimates: localized.values.sorted { $0.id < $1.id },
-                    origin: survey.originGPS)
-            let url = try SessionReport.writeReportFile(bands: scanner.bands,
-                                                        edges: scanner.meshEdges,
-                                                        sessionStart: scanner.sessionStart,
-                                                        survey: surveyData)
-            exportedReport = ExportedReport(url: url)
-        } catch {
-            withAnimation { isExporting = false }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            do {
+                // Survey estimates ride along whenever a survey ran this
+                // session (running or frozen) and actually placed someone.
+                let localized = survey.localizedEstimates
+                let surveyData: SurveyReportData? = localized.isEmpty
+                    ? nil
+                    : SurveyReportData(
+                        estimates: localized.values.sorted { $0.id < $1.id },
+                        origin: survey.originGPS)
+                let url = try SessionReport.writeReportFile(bands: scanner.bands,
+                                                            edges: scanner.meshEdges,
+                                                            sessionStart: scanner.sessionStart,
+                                                            survey: surveyData)
+                exportedReport = ExportedReport(url: url)
+            } catch {
+                withAnimation { isExporting = false }
+            }
         }
     }
 
     private func beginCollectedDataExport() {
         exportStatusText = "Preparing collected map data…"
         withAnimation { isExporting = true }
-        guard let url = survey.debugLog.writeFile() else {
-            withAnimation { isExporting = false }
-            return
+        // Same one-beat deferral as the people report: the log flush + copy
+        // are MainActor-bound and blocked the ring from ever appearing.
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            guard let url = survey.debugLog.writeFile() else {
+                withAnimation { isExporting = false }
+                return
+            }
+            exportedReport = ExportedReport(url: url)
         }
-        exportedReport = ExportedReport(url: url)
     }
 
     private var exportStatusBar: some View {

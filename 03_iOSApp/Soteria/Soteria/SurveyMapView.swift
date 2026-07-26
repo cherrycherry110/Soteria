@@ -11,6 +11,9 @@
 
 import SwiftUI
 import UIKit
+// Explicit: drawSatellite reads originGPS.coordinate, and CLLocation's
+// members don't arrive transitively through SurveyEngine on this SDK.
+import CoreLocation
 
 private enum SurveyMapStyle {
     // 14 pt (v1.5, was 18): smaller "You"/person bubbles by user request —
@@ -116,6 +119,15 @@ private final class SurveyMapMotion {
         return dt
     }
 
+    /// Direct-manipulation rotation (two-finger twist): jump the displayed
+    /// rotation to the fingers and kill the spring's chase velocity —
+    /// residual velocity from a heading-up glide would keep dragging the map
+    /// for a beat after the gesture takes over.
+    func setRotation(_ angle: CGFloat) {
+        mapRotation = angle
+        rotationVelocity = 0
+    }
+
     func display(for estimate: BandLocationEstimate, dt: TimeInterval) -> BandDisplay {
         let target = BandDisplay(position: estimate.position,
                                  sigmaMajor: estimate.sigmaMajor,
@@ -182,6 +194,7 @@ private final class SurveyMapMotion {
 private struct MapGestureSurface: UIViewRepresentable {
     var onPan: (CGSize) -> Void             // incremental screen-point delta
     var onPinch: (CGFloat, CGPoint) -> Void // incremental factor + local centroid
+    var onRotate: (CGFloat, CGPoint) -> Void // incremental radians + local centroid
     var onTap: (CGPoint) -> Void
     var onDoubleTap: () -> Void
 
@@ -196,6 +209,9 @@ private struct MapGestureSurface: UIViewRepresentable {
         let pinch = UIPinchGestureRecognizer(target: context.coordinator,
                                              action: #selector(Coordinator.pinch(_:)))
         pinch.delegate = context.coordinator
+        let rotate = UIRotationGestureRecognizer(target: context.coordinator,
+                                                 action: #selector(Coordinator.rotate(_:)))
+        rotate.delegate = context.coordinator
         let doubleTap = UITapGestureRecognizer(target: context.coordinator,
                                                action: #selector(Coordinator.doubleTap(_:)))
         doubleTap.numberOfTapsRequired = 2
@@ -206,6 +222,7 @@ private struct MapGestureSurface: UIViewRepresentable {
         tap.require(toFail: doubleTap)
         view.addGestureRecognizer(pan)
         view.addGestureRecognizer(pinch)
+        view.addGestureRecognizer(rotate)
         view.addGestureRecognizer(doubleTap)
         view.addGestureRecognizer(tap)
         return view
@@ -243,6 +260,12 @@ private struct MapGestureSurface: UIViewRepresentable {
             recognizer.scale = 1
         }
 
+        @objc func rotate(_ recognizer: UIRotationGestureRecognizer) {
+            guard recognizer.state == .changed, let view = recognizer.view else { return }
+            parent.onRotate(recognizer.rotation, recognizer.location(in: view))
+            recognizer.rotation = 0
+        }
+
         @objc func tap(_ recognizer: UITapGestureRecognizer) {
             guard let view = recognizer.view else { return }
             parent.onTap(recognizer.location(in: view))
@@ -267,13 +290,25 @@ struct SurveyMapView: View {
     @State private var zoom: CGFloat = 1
     @State private var pan: CGSize = .zero
     @State private var cameraFlash = false
+    // @State, not `let` (the project's map gotcha #1): the view struct
+    // re-inits on every scanner publish and a fresh store each time would
+    // re-fetch every visible tile.
+    @State private var tileStore = SatelliteTileStore()
+    @State private var satelliteOn = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.displayScale) private var displayScale
+    @Environment(\.colorScheme) private var colorScheme
     @State private var selectedID: String?
     @State private var cardExpanded = true
     @State private var notLocalizedExpanded: Set<String> = []
     @Namespace private var notLocalizedMorph
-    private enum OrientationMode: Equatable { case northUp, headingUp }
+    /// `.free` (v1.9) = the user twisted the map with two fingers: rotation
+    /// is theirs (like pan/zoom after a drag), until the compass button or a
+    /// viewport reset re-engages north-up. Entering it from heading-up is the
+    /// requested behavior — a manual twist means "stop following me".
+    private enum OrientationMode: Equatable { case northUp, headingUp, free }
     @State private var orientationMode: OrientationMode = .northUp
+    @State private var manualRotation: CGFloat = 0
 
     private var bandsByID: [String: DiscoveredBand] {
         Dictionary(uniqueKeysWithValues: scanner.bands.map { ($0.id, $0) })
@@ -442,6 +477,8 @@ struct SurveyMapView: View {
             guard let heading = survey.phoneHeading ?? survey.phoneHeadingCompass
             else { return 0 }
             return .pi / 2 - heading
+        case .free:
+            return manualRotation
         }
     }
 
@@ -464,8 +501,14 @@ struct SurveyMapView: View {
                     // solo doesn't snap them from stale positions.
                     motion.prune(keeping: Set(visible.map(\.id)))
                     updateFit(size: size, frameInterval: dt, visible: drawn)
-                    drawGrid(context: context, size: size)
-                    drawTrail(context: context)
+                    drawSatellite(context: context, size: size,
+                                  bottomInset: bottomInset)
+                    // The metric grid is the abstract-canvas reference; over
+                    // imagery it reads as clutter (v1.11, user request) —
+                    // the scale bar keeps carrying the metric.
+                    if !(satelliteOn && satelliteAvailable) {
+                        drawGrid(context: context, size: size)
+                    }
                     drawEstimates(context: context, now: now, dt: dt,
                                   visible: drawn, bandsByID: byID)
                     drawPhone(context: context)
@@ -488,6 +531,11 @@ struct SurveyMapView: View {
                     },
                     onPinch: { scale, center in
                         viewport.locked = true
+                        // Pinch = manual mode too (v1.11, user request):
+                        // zooming out of heading-up freezes the rotation
+                        // where it is instead of keeping the map turning
+                        // underneath the gesture.
+                        enterManualMode()
                         let target = min(max(zoom * scale, 0.2), 8)
                         let factor = target / zoom
                         zoom = target
@@ -499,6 +547,34 @@ struct SurveyMapView: View {
                         let cy = viewport.size.height / 2
                         pan.width = (center.x - cx) * (1 - factor) + pan.width * factor
                         pan.height = (center.y - cy) * (1 - factor) + pan.height * factor
+                    },
+                    onRotate: { delta, center in
+                        // A two-finger twist hands rotation to the user
+                        // (v1.9): in heading-up especially, twisting means
+                        // "stop following me" — the map drops to manual mode
+                        // where pan, zoom and rotation are all the user's.
+                        viewport.locked = true
+                        enterManualMode()
+                        // UIRotation's positive = fingers turning clockwise
+                        // on screen; +mapRotation renders counter-clockwise
+                        // (the survey→screen transform flips y), so invert.
+                        let dR = -delta
+                        // Rotate about the finger centroid, not the screen
+                        // center: the induced screen-space rotation of the
+                        // centroid's offset from the view center is undone
+                        // through pan, so the point under the fingers stays
+                        // put (same idea as the pinch anchor).
+                        let c = CGPoint(x: viewport.size.width / 2 + pan.width,
+                                        y: viewport.size.height / 2 + pan.height)
+                        let u = center.x - c.x
+                        let v = center.y - c.y
+                        pan.width += u - (u * cos(dR) + v * sin(dR))
+                        pan.height += v - (-u * sin(dR) + v * cos(dR))
+                        // Track the fingers exactly — springing the displayed
+                        // rotation toward the target would lag the gesture
+                        // AND break the centroid compensation above.
+                        motion.setRotation(motion.mapRotation + dR)
+                        manualRotation = motion.mapRotation
                     },
                     onTap: { location in
                         let hit = hitTest(location)
@@ -517,8 +593,29 @@ struct SurveyMapView: View {
             zoom = 1
             pan = .zero
         }
+        // A manual twist/zoom is part of the viewport being "taken over" —
+        // reset returns rotation to north-up along with zoom/pan (heading-up
+        // reached by plain panning is a deliberate mode choice and survives).
+        if orientationMode == .free { orientationMode = .northUp }
         viewport.locked = false
         viewport.hasFit = false
+    }
+
+    /// Pinch or twist → the third orientation state (v1.11): rotation is
+    /// frozen where it currently POINTS (not where a heading-up spring was
+    /// still gliding to — `setRotation` also zeroes the chase velocity) and
+    /// stays the user's until the viewport reset re-engages north-up.
+    private func enterManualMode() {
+        guard orientationMode != .free else { return }
+        motion.setRotation(motion.mapRotation)
+        manualRotation = motion.mapRotation
+        orientationMode = .free
+    }
+
+    /// Any live gesture state: the side controls swap the compass for the
+    /// viewport-reset button while this is true.
+    private var viewportTakenOver: Bool {
+        zoom != 1 || pan != .zero || viewport.locked
     }
 
     /// Solo mode (v1.5): while a person is selected, everyone else hides
@@ -551,6 +648,165 @@ struct SurveyMapView: View {
     }
 
     // MARK: - Drawing
+
+    /// Whether the satellite underlay can be geo-referenced at all: it needs
+    /// the GPS origin stamp (survey 0,0 → lat/lon) AND the compass-calibrated
+    /// northAngle (survey axes → east/north). Without either there is no
+    /// defensible way to place imagery, so the toggle stays hidden.
+    private var satelliteAvailable: Bool {
+        survey.originGPS != nil && survey.northAngle != nil
+    }
+
+    /// Web-fetched satellite underlay (v1.8, Esri World Imagery). Tiles are
+    /// geo-referenced through the SAME survey→east/north rotation the metric
+    /// grid uses plus the GPS origin stamp, so imagery, grid and bearings
+    /// always agree. Each tile maps tile-pixel space onto the screen with an
+    /// affine transform built from three geo-referenced corners — rotation,
+    /// zoom, the y-flip and the local Mercator stretch all fall out of the
+    /// corner positions, and treating a tile as affine is exact to well under
+    /// a pixel at site scale. Display-only: nothing here touches solver
+    /// samples, poses, or exports.
+    private func drawSatellite(context: GraphicsContext, size: CGSize,
+                               bottomInset: CGFloat) {
+        guard satelliteOn, let origin = survey.originGPS,
+              let north = survey.northAngle else { return }
+        let s = viewport.fitScale * zoom
+        guard s > 0.5 else { return }
+        let lat0 = origin.coordinate.latitude
+        let lon0 = origin.coordinate.longitude
+        let latCos = cos(lat0 * .pi / 180)
+        guard latCos > 0.01 else { return }
+        let cosN = cos(north), sinN = sin(north)
+        // Same local flat-earth constant as SurveyEngine.surveyPosition(of:) —
+        // the imagery must land exactly where the engine puts GPS fixes.
+        let metersPerDegree = 111_132.0
+
+        func surveyPoint(latitude: Double, longitude: Double) -> CGPoint {
+            let n = (latitude - lat0) * metersPerDegree
+            let e = (longitude - lon0) * metersPerDegree * latCos
+            return CGPoint(x: e * sinN + n * cosN, y: n * sinN - e * cosN)
+        }
+        func geo(of p: CGPoint) -> (latitude: Double, longitude: Double) {
+            let e = Double(p.x * sinN - p.y * cosN)
+            let n = Double(p.x * cosN + p.y * sinN)
+            return (lat0 + n / metersPerDegree,
+                    lon0 + e / (metersPerDegree * latCos))
+        }
+
+        // Preference-ordered imagery sources for this site (v1.10): regional
+        // open-data orthophotos whose coverage box contains the origin, then
+        // Esri world-wide. The per-tile loop below walks them in order.
+        let sources = SatelliteTileSource.sources(latitude: lat0, longitude: lon0)
+
+        // Zoom level: one tile pixel per DEVICE pixel (full Retina scale),
+        // ceiling at the finest LOD any eligible source serves. If the
+        // viewport (rotation over-covers via the bounding box) would need
+        // too many tiles, step down — coarser beats a fetch storm.
+        let quality = Double(min(displayScale, 3))
+        let maxSourceZ = sources.map(\.maxZ).max() ?? 19
+        var z = min(maxSourceZ, max(2, Int(ceil(
+            log2(WebMercator.equatorResolution * latCos * Double(s) * quality)))))
+        let cornersGeo = [CGPoint.zero, CGPoint(x: size.width, y: 0),
+                          CGPoint(x: 0, y: size.height),
+                          CGPoint(x: size.width, y: size.height)]
+            .map { geo(of: mapPoint($0)) }
+
+        func tileRange(z: Int) -> (x0: Int, x1: Int, y0: Int, y1: Int) {
+            let t = cornersGeo.map {
+                WebMercator.tileXY(latitude: $0.latitude,
+                                   longitude: $0.longitude, z: z)
+            }
+            let maxIndex = (1 << z) - 1
+            func clamp(_ v: Double) -> Int {
+                max(0, min(maxIndex, Int(v.rounded(.down))))
+            }
+            return (clamp(t.map(\.x).min() ?? 0), clamp(t.map(\.x).max() ?? 0),
+                    clamp(t.map(\.y).min() ?? 0), clamp(t.map(\.y).max() ?? 0))
+        }
+        var range = tileRange(z: z)
+        while (range.x1 - range.x0 + 1) * (range.y1 - range.y0 + 1) > 60, z > 2 {
+            z -= 1
+            range = tileRange(z: z)
+        }
+
+        func drawTiles(level: Int, range: (x0: Int, x1: Int, y0: Int, y1: Int)) {
+            for ty in range.y0...range.y1 {
+                for tx in range.x0...range.x1 {
+                    let key = SatelliteTileKey(z: level, x: tx, y: ty)
+                    // First source that has this tile draws it. A source
+                    // marked permanently missing falls through to the next;
+                    // a fetch still in flight stops the walk — asking the
+                    // next source too would double the traffic for tiles
+                    // the preferred one is about to deliver.
+                    var tile: CGImage?
+                    for source in sources where level <= source.maxZ {
+                        if let image = tileStore.image(for: key, from: source) {
+                            tile = image
+                            break
+                        }
+                        if !tileStore.isMissing(key, from: source) { break }
+                    }
+                    guard let tile else { continue }
+                    let nw = WebMercator.coordinate(x: Double(tx), y: Double(ty), z: level)
+                    let ne = WebMercator.coordinate(x: Double(tx + 1), y: Double(ty), z: level)
+                    let sw = WebMercator.coordinate(x: Double(tx), y: Double(ty + 1), z: level)
+                    let p00 = screenPoint(surveyPoint(latitude: nw.latitude,
+                                                      longitude: nw.longitude))
+                    let p10 = screenPoint(surveyPoint(latitude: ne.latitude,
+                                                      longitude: ne.longitude))
+                    let p01 = screenPoint(surveyPoint(latitude: sw.latitude,
+                                                      longitude: sw.longitude))
+                    let transform = CGAffineTransform(
+                        a: (p10.x - p00.x) / 256, b: (p10.y - p00.y) / 256,
+                        c: (p01.x - p00.x) / 256, d: (p01.y - p00.y) / 256,
+                        tx: p00.x, ty: p00.y)
+                    context.drawLayer { layer in
+                        layer.concatenate(transform)
+                        // Half-pixel bleed hides antialiased tile seams.
+                        layer.draw(Image(decorative: tile, scale: 1),
+                                   in: CGRect(x: -0.5, y: -0.5,
+                                              width: 257, height: 257))
+                    }
+                }
+            }
+        }
+        // Progressive refinement (v1.10 — the adaptive-resolution core):
+        // coarse levels draw first, every finer level that has tiles draws
+        // over them, so each screen area ends at the FINEST imagery any
+        // source actually serves there. Esri's regional ceiling varies (z19
+        // Munich, z21 Vienna/Zurich/Cologne — probed live) and the old
+        // single-level + z19-underlay pair skipped every level between 19
+        // and the computed z, wasting available detail. Coarse ranges are a
+        // handful of tiles, so the extra passes cost little.
+        let base = max(2, min(19, z))
+        var level = base
+        while level <= z {
+            drawTiles(level: level,
+                      range: level == z ? range : tileRange(z: level))
+            level += 1
+        }
+
+        // Tone the imagery toward the mode's background so the existing
+        // overlays keep their contrast: light mode needs a stronger wash
+        // (black labels on mid-dark imagery), dark mode's white labels
+        // already read on near-full-strength imagery.
+        context.fill(Path(CGRect(origin: .zero, size: size)),
+                     with: .color(Color(.systemBackground)
+                        .opacity(colorScheme == .dark ? 0.15 : 0.28)))
+
+        // Every eligible source gets its required credit while imagery shows.
+        var credits: [String] = []
+        for source in sources where !credits.contains(source.attribution) {
+            credits.append(source.attribution)
+        }
+        let credit = Text("Imagery: " + credits.joined(separator: " · "))
+            .font(.system(size: 8))
+            .foregroundStyle(Color(.secondaryLabel))
+        context.draw(context.resolve(credit),
+                     at: CGPoint(x: size.width / 2,
+                                 y: size.height - 6 - bottomInset / 2),
+                     anchor: .bottom)
+    }
 
     /// The metric grid is drawn on the EAST/NORTH axes, not on the survey
     /// frame's own x/y (v1.2.2). ARKit hands us an arbitrary world rotation,
@@ -613,31 +869,6 @@ struct SurveyMapView: View {
                            lineWidth: max(0.35, 0.5 * visualScale))
             y += spacing
         }
-    }
-
-    /// Faded breadcrumb of the walked path — makes survey coverage visible,
-    /// so the "walk an L" / perpendicular-leg hints have something on screen
-    /// to act against. Display-only: reads the already-thinned published
-    /// trail; nothing here feeds the solver.
-    private func drawTrail(context: GraphicsContext) {
-        let trail = survey.trail
-        guard trail.count >= 2 else { return }
-        // The trail caps at 3000 points; stroking every one at 60 Hz would
-        // outweigh all other layers. ≤ ~400 segments keeps the shape.
-        let step = max(1, trail.count / 400)
-        var path = Path()
-        path.move(to: screenPoint(trail[0]))
-        var i = step
-        while i < trail.count {
-            path.addLine(to: screenPoint(trail[i]))
-            i += step
-        }
-        // Bridge the last thinned point to the live dot.
-        path.addLine(to: screenPoint(motion.phonePosition))
-        context.stroke(path,
-                       with: .color(SoteriaDesign.normal.opacity(0.25)),
-                       style: StrokeStyle(lineWidth: max(1, 1.5 * visualScale),
-                                          lineCap: .round, lineJoin: .round))
     }
 
     private func drawEstimates(context: GraphicsContext, now: Date,
@@ -826,11 +1057,25 @@ struct SurveyMapView: View {
     // MARK: - Overlays
 
     private var statusBar: some View {
-        // ONE status capsule (the operator-hint text bubble was removed in
+        // Pose-quality capsule (the operator-hint text bubble was removed in
         // v5.4.1): normally the pose-quality label; while the camera is
         // covered it BECOMES the warning — flashing red, same glass, and it
-        // reverts the instant ARKit gets usable frames again.
+        // reverts the instant ARKit gets usable frames again. Since v1.9 a
+        // small GPS-quality pill sits under it (same glass treatment).
         HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 6) {
+                poseCapsule
+                if survey.phase == .running { gpsCapsule }
+            }
+            Spacer()
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, 6)
+    }
+
+    @ViewBuilder
+    private var poseCapsule: some View {
+        Group {
             if survey.phase == .running, survey.cameraObscured {
                 Label("Camera covered", systemImage: "camera.fill")
                     .font(.caption.weight(.semibold))
@@ -860,16 +1105,54 @@ struct SurveyMapView: View {
                     .padding(.vertical, 5)
                     .glassEffect(.regular, in: Capsule())
             }
-            Spacer()
         }
-        .padding(.horizontal, 12)
-        .padding(.top, 6)
+    }
+
+    /// GPS-quality pill (v1.9): the traffic light is the fix's horizontal
+    /// accuracy — the honest "how good is GPS right now", matching the fix
+    /// gating used elsewhere (resume seeding caps at 30 m). Display-only,
+    /// like every other GPS use outside the resume anchor. The periodic
+    /// timeline exists for staleness: when fixes STOP arriving nothing
+    /// publishes, so without it the pill would freeze on the last verdict.
+    private var gpsCapsule: some View {
+        TimelineView(.periodic(from: .now, by: 2)) { timeline in
+            let status = gpsStatus(at: timeline.date)
+            Label {
+                Text(status.text)
+                    .foregroundStyle(.secondary)
+            } icon: {
+                Image(systemName: "location.fill")
+                    .foregroundStyle(status.color)
+            }
+            .font(.caption)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .glassEffect(.regular, in: Capsule())
+        }
+    }
+
+    private func gpsStatus(at now: Date) -> (color: Color, text: String) {
+        guard let fix = survey.latestGPS,
+              now.timeIntervalSince(fix.timestamp) < 15 else {
+            return (SoteriaDesign.emergency, "No GPS")
+        }
+        let acc = fix.horizontalAccuracy
+        let text = "GPS ±\(Int(acc.rounded())) m"
+        if acc <= 15 { return (.green, text) }
+        if acc <= 40 { return (.yellow, text) }
+        return (SoteriaDesign.emergency, text)
     }
 
     @ViewBuilder
     private var sideControls: some View {
         VStack(spacing: 10) {
-            if zoom != 1 || pan != .zero || viewport.locked {
+            // ONE top slot (v1.11, user request): while the user has taken
+            // the viewport over with fingers, the compass arrow is REPLACED
+            // in place by the viewport-reset button (no third stacked
+            // button); reset hands the slot back. The compass itself only
+            // ever toggles north-up ↔ heading-up — manual mode is entered by
+            // gesture, left by reset.
+            if viewportTakenOver {
                 Button { resetViewport() } label: {
                     Image(systemName: "viewfinder")
                         .font(.system(size: 17, weight: .medium))
@@ -879,11 +1162,11 @@ struct SurveyMapView: View {
                 .buttonBorderShape(.circle)
                 .tint(.primary)
                 .accessibilityLabel("Reset map view")
-            }
-            if survey.northAngle != nil {
+            } else if survey.northAngle != nil {
                 Button {
                     withAnimation(.smooth(duration: 0.3)) {
-                        orientationMode = orientationMode == .northUp ? .headingUp : .northUp
+                        orientationMode = orientationMode == .northUp
+                            ? .headingUp : .northUp
                     }
                 } label: {
                     Image(systemName: "location.north.fill")
@@ -897,7 +1180,26 @@ struct SurveyMapView: View {
                 .accessibilityLabel(orientationMode == .northUp
                     ? "North up. Switch to heading up"
                     : "Heading up. Switch to north up")
-                .accessibilityValue(orientationMode == .northUp ? "North up" : "Heading up")
+                .accessibilityValue(orientationMode == .northUp
+                    ? "North up" : "Heading up")
+            }
+            // Satellite underlay toggle (v1.8), under the top slot. Appears
+            // only once the imagery can actually be geo-referenced (GPS
+            // origin + north calibration); blue while active per the palette
+            // (operational emphasis).
+            if satelliteAvailable {
+                Button { satelliteOn.toggle() } label: {
+                    Image(systemName: satelliteOn
+                        ? "globe.americas.fill" : "globe.americas")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(satelliteOn ? SoteriaDesign.normal
+                                                     : Color.primary)
+                        .frame(width: 42, height: 42)
+                }
+                .buttonStyle(.glass)
+                .buttonBorderShape(.circle)
+                .accessibilityLabel(satelliteOn
+                    ? "Hide satellite imagery" : "Show satellite imagery")
             }
         }
         .padding(.trailing, 12)

@@ -1,7 +1,7 @@
 // ============================================================================
 //  band_nrf52 — Milestone 6: self-propagating SOS mesh
 // ----------------------------------------------------------------------------
-//  Port of the ESP32-C3 band firmware (../01_Band/src/main.c) to the
+//  Port of the ESP32-C3 band firmware (../01_Band/src/main.c, frozen) to the
 //  nRF52840 using the Adafruit Bluefruit BLE stack, with a bracelet-to-
 //  bracelet mesh that both SPREADS the SOS outward and RELAYS vitals back.
 //
@@ -129,7 +129,7 @@ static void led_apply(uint8_t intensity)
     analogWrite(LED_PIN, intensity);  // active-HIGH on this board (HIGH = on)
 }
 
-// ---- Shared BLE contract (must match ../01_Band/src/main.c) ------------------
+// ---- Shared BLE contract (must match the app's BLEScanner + InjectScanner) ---
 #define UUID_TAIL 0xde,0xbc,0x9a,0x78,0x56,0x34,0x12,0x78,0x56,0x34,0x12,0x78,0x56,0x34,0x12
 static const uint8_t SVC_UUID128[16] = {0xf0, UUID_TAIL};
 static const uint8_t CNT_UUID128[16] = {0xf1, UUID_TAIL};

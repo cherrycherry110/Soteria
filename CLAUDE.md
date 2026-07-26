@@ -7,12 +7,15 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 Bachelor-thesis project: a wearable bracelet that helps first responders locate people trapped in
 collapsed buildings.
 
-- **The Band** — `01_Band_nRF52/` is the **primary nRF52840 target**; `01_Band/` is a
-  feature-parity **ESP32-C3 test-fleet port** (not the low-power product direction). Broadcasts a
-  MAX30102 life signal over BLE; an SOS wake-floods through the mesh; ACTIVE bands relay vitals,
-  identity fragments, and neighbour reports. **Both targets speak the identical BLE contract**
-  (UUIDs, 19-byte life packet + 12-byte legacy fallback, CMD bytes, identity) — the iOS app
-  works with either board. Stated once here; holds everywhere below.
+- **The Band** — `01_Band_nRF52/` is the **primary nRF52840 target and the ONLY maintained
+  firmware**; `01_Band/` is a **RETIRED ESP32-C3 test-fleet port, FROZEN 2026-07-24** — never
+  edit, build, or flash it again (only ESP32-specific content below is historical record; the
+  shared contract/behaviour subsections stay live — enumerated at the section head). Broadcasts
+  a MAX30102 life signal over BLE; an SOS wake-floods through the mesh; ACTIVE bands relay vitals,
+  identity fragments, and neighbour reports. Both targets speak the identical BLE contract
+  (UUIDs, 19-byte life packet + 12-byte legacy fallback, CMD bytes, identity) as of the freeze —
+  the iOS app still works with an already-flashed ESP32 board, but **contract changes now go
+  into `01_Band_nRF52/` + the app only**; the frozen ESP32 port simply falls behind.
 - **Soteria** (`03_iOSApp/Soteria/`): the ONE iOS app, with two modes switched via the top-left
   navigation title. **Find mode** = rescuer surface (band list, global SOS, find-me ping,
   localization map). **Inject mode** = setup surface (writes name/birthday/gender/SSN over BLE,
@@ -33,8 +36,8 @@ synced via GitHub push/pull. The former nested per-app repos were absorbed on 20
 history is authoritative from 2026-07-13 onward** (see Repo conventions).
 
 ```
-01_Band/                    # ESP32-C3 test-fleet port (ESP-IDF + NimBLE); src/main.c (~1.6 k lines);
-                            #  one env [env:band]; edit sdkconfig.defaults, NOT generated sdkconfig.band
+01_Band/                    # RETIRED ESP32-C3 test-fleet port (ESP-IDF + NimBLE); FROZEN
+                            #  2026-07-24 — never edit/build/flash; src/main.c; one env [env:band]
 01_Band_nRF52/              # nRF52840 primary firmware (Arduino/Bluefruit); src/main.cpp; one env
                             #  [env:band_nrf52]; tools/ = Mac-side bleak mesh sniffers (see README)
 02_SearchDevice/            # empty
@@ -62,7 +65,12 @@ CLAUDE.md / Rescue Bracelet Project Manifesto.pages / soteria-icon-1024-light.pn
 The iOS app uses Xcode **filesystem-synchronized groups** — new `.swift` files under `Soteria/`
 are auto-discovered into the app target, no `.xcodeproj` edit required.
 
-## Band firmware (`01_Band/`)
+## Band firmware (`01_Band/`) — RETIRED, FROZEN 2026-07-24
+
+> Never edit, build, or flash this port. ESP32-specific content here (toolchain, commands,
+> wiring, power experiments) is historical record. Still LIVE — the nRF52 + app anchor to them:
+> the state machine, BLE contract, SOS lockout, adv-interval rationale, advertising ownership,
+> and the MAX30102 BPM/beat-age semantics.
 
 **Toolchain:** PlatformIO + **ESP-IDF** (not Arduino); BLE stack **NimBLE**
 (`CONFIG_BT_NIMBLE_ENABLED=y`, Bluedroid disabled). Board `esp32-c3-devkitm-1`. Console over USB
@@ -95,24 +103,28 @@ Transitions come from `CMD_*` writes, the SOS wake flood, and the persisted latc
   the fast adv rate).
 
 **SOS lockout (stated once — applies everywhere):** in ACTIVE the band refuses (a) identity
-writes (`id_access_cb` returns `BLE_ATT_ERR_WRITE_NOT_PERMITTED`) and (b) `CMD_INJECT` — the
-wearer's data must not change underneath a rescue. Inject mode mirrors this (form hidden, lock
+writes (ATT "write not permitted" — nRF52 write-authorize callback, ESP32 `id_access_cb`) and
+(b) `CMD_INJECT` — the wearer's data must not change underneath a rescue. Inject mode mirrors
+this (form hidden, lock
 label). A pending wake request also counts as locked; on nRF52 a deferred identity transaction is
 discarded if SOS becomes ACTIVE after GATT authorization but before the LittleFS write runs.
 
 ### BLE contract
 
-Shared between both firmware targets and the app's two scanners (`BLEScanner` +
-`InjectScanner`) — change it in lock-step in all of them.
+Shared between the nRF52 firmware and the app's two scanners (`BLEScanner` +
+`InjectScanner`) — change it in lock-step in all of them, plus the Mac-side bleak sniffers in
+`01_Band_nRF52/tools/` (they hardcode the same payload offsets). NOT the frozen ESP32 port: it
+falls behind, so after the first post-freeze wire change pull any still-flashed ESP32 boards
+from mixed-fleet mesh tests (they would relay/parse the old layout as garbage).
 
 | Role     | UUID                                       | Flags          | Notes |
 |----------|--------------------------------------------|----------------|-------|
 | Service  | `12345678-1234-5678-1234-56789abcdef0`     | primary        | scan filter on the iOS side |
 | Counter  | `…56789abcdef1`                            | read + notify  | string `"#N"`, mostly a liveness/test channel |
 | Command  | `…56789abcdef2`                            | write          | single-byte CMD codes (see below) |
-| Identity | `…56789abcdef3`                            | read + write   | pipe-delimited UTF-8 string; persisted in NVS |
+| Identity | `…56789abcdef3`                            | read + write   | pipe-delimited UTF-8 string; persisted (nRF52 LittleFS, ESP32 NVS) |
 
-Identity: **read** only in ACTIVE (else `BLE_ATT_ERR_READ_NOT_PERMITTED` — sealed until a rescuer
+Identity: **read** only in ACTIVE (else ATT "read not permitted" — sealed until a rescuer
 wakes the band); **write** accepted in STANDBY/INJECT, refused in ACTIVE; zero-length clears; max
 `IDENTITY_MAX` (96 B; the ESP buffer is `IDENTITY_MAX + 1`, so payload + NUL terminator both
 fit). Writes commit before runtime state changes (ESP32: NVS `namespace="band",
@@ -156,9 +168,11 @@ bytes are read passively, no GATT connection needed.
 > **Naming note (Soteria rebrand):** the advertised *name* is `SOTE-AABBCC` (was `BAND-`), but
 > the manufacturer **magic stays `"BAND"`** (mesh sub-tags `"BNDI"`/`"BNDN"`) — internal on-wire
 > signatures, never user-visible, deliberately unchanged to avoid a lock-step contract break for
-> zero benefit. Don't "fix" the mismatch unless you change **both firmwares and both app parsers
-> together**. The name must stay ≤ 11 chars (4-char prefix): the nRF52 packs name + UUID into the
-> 31-byte scan response with zero headroom, and Bluefruit's `addName()` silently truncates.
+> zero benefit. Don't "fix" the mismatch unless you change **the nRF52 firmware and both app
+> parsers together** (flashed ESP32 boards then fall behind — accepted, per the freeze rule; the
+> reason not to is zero benefit, not the fleet). The name must stay ≤ 11 chars (4-char prefix):
+> the nRF52 packs name + UUID into the 31-byte scan response with zero headroom, and Bluefruit's
+> `addName()` silently truncates.
 
 ### Why STANDBY's adv interval is 3 s (not 10 s)
 
@@ -174,12 +188,12 @@ trains and never swaps relay payloads under a GATT session; STANDBY keeps the la
 advertising while the CPU only wake-sniffs. Do not add a second task that stops/restarts
 advertising — earlier races caused phantom unreachable bands.
 
-### Power management (light sleep)
+### Power management (light sleep) — ESP32, historical
 
-The ESP32 release deliberately sets `BAND_LIGHT_SLEEP=0`: a `=1` build stopped advertising once
+The ESP32 release deliberately set `BAND_LIGHT_SLEEP=0`: a `=1` build stopped advertising once
 the USB serial port closed during untethered verification (2026-07-13). `sdkconfig.defaults`
-still compiles PM/tickless-idle/modem-sleep for a controlled A/B build — **do not ship it without
-verifying advertising, scanning, GATT, and current draw untethered.** Deep sleep is incompatible
+still compiles PM/tickless-idle/modem-sleep for a then-planned A/B build — moot since the
+freeze; the port is never built again. Deep sleep is incompatible
 with the BLE wake contract (controller off = unreachable). nRF52 power work is separate and
 measurement-driven; never present ESP estimates as measured nRF52 results.
 
@@ -208,6 +222,9 @@ only on `hr_wake()`/`hr_sleep()`.
 
 ### Common commands
 
+> Historical record — the port is FROZEN; never edit, build, or flash it again. Live build
+> commands are in the nRF52840 section below.
+
 Run all `pio` commands from `01_Band/`:
 
 ```bash
@@ -229,12 +246,13 @@ The `/dev/cu.usbmodem*` glob is ambiguous with two boards plugged in — plug in
 override with `--upload-port /dev/cu.usbmodem<location_id>`. Use `~/.platformio/penv/bin/pio` if
 `pio` isn't on PATH.
 
-### Tests
+## Tests (project-wide)
 
 **No automated test suite anywhere in this project** — not firmware, not the iOS app
-(PlatformIO stub READMEs only; no XCTest targets). Verify **on real hardware**: flash, drive from
-the serial monitor (nRF52 keys `w`/`s`/`b`/`i`/`o`/`?`) or the phone, watch logs. Future firmware
-unit tests would live in `01_Band/test/` (`pio test -e band`).
+(a PlatformIO stub README in the frozen port only; no XCTest targets). Verify **on real
+hardware**: flash, drive from the serial monitor (nRF52 keys `w`/`s`/`b`/`i`/`o`/`?`) or the
+phone, watch logs. Future firmware unit tests would live in a to-be-created
+`01_Band_nRF52/test/` (`pio test -e band_nrf52`).
 
 ## nRF52840 firmware (`01_Band_nRF52/`) — PRIMARY; M5 POWER TUNING PENDING
 
@@ -251,7 +269,8 @@ cd 01_Band_nRF52
 **Dev board:** AYWHP "Pro Micro nRF52840" (nice!nano-class clone, Adafruit UF2 bootloader); built
 as `board = adafruit_feather_nrf52840` (same BSP/bootloader/S140; only the pin map differs).
 Upload: adafruit-nrfutil serial DFU — 1200 bps touch-reset; if it fails, double-tap RESET.
-Enumerates as `/dev/cu.usbmodem*` (`nice!nano`, VID 239A).
+Enumerates as `/dev/cu.usbmodem*` (`nice!nano`, VID 239A); the glob is ambiguous with a second
+usbmodem device attached — plug in one at a time, or pass `--upload-port`.
 
 **Board-specific gotchas (hard-won):**
 - **Onboard blue LED = nRF P0.15 = Arduino pin 24** in the Feather map; `LED_BUILTIN` (D3 =
@@ -304,7 +323,7 @@ Enumerates as `/dev/cu.usbmodem*` (`nice!nano`, VID 239A).
   STANDBY (wake sniff ~8%); the standby-µA win needs duty tuning + measurement (the Adafruit
   core's tickless idle already gates the CPU during `delay()` via `sd_app_evt_wait()`).
 
-### Mesh: SOS wake-flood + vitals relay (M6/M7) — both firmware targets + Soteria
+### Mesh: SOS wake-flood + vitals relay (M6/M7) — nRF52 + Soteria (flashed ESP32 boards interoperate, frozen)
 
 Find mode consumes the mesh. Inject mode (`InjectScanner`) keys bands by CBPeripheral and
 **ignores relayed foreign payloads** (`hops > 0`) — an ACTIVE band re-advertises neighbours'
@@ -479,8 +498,15 @@ errors (write not permitted, char not found) still fail immediately; pings never
   and RE-ANCHORS instead of wiping — the new (arbitrary) AR frame is rotated so the compass
   matches the persisted `northAngle` and pinned to the last recorded phone position
   (`frameAnchor`; pose intake gated via `awaitingAnchor` until a <35°-accuracy fix pairs with a
-  FRESH staged AR heading — assumes the operator reopens roughly where they closed; the
-  movement-confirm machinery absorbs the rest). Since v5.3 the gate cannot hang: a 20 s watchdog
+  FRESH staged AR heading). The reopen-where-you-closed assumption is GPS-BOUNDED since v1.7
+  (`resumeAnchorTarget`): while the anchor is pending the best FRESH fix (hAcc ≤ 30 m, age
+  < 30 s — CoreLocation replays cached fixes) is staged, and the anchor holds for one up to 10 s
+  (inside the watchdog, so GPS-dark sites just anchor the old way); if the GPS-derived position
+  (compensated origin stamp + `northAngle`) disagrees with the restored position by
+  > max(12 m, 2·σ_combined) the anchor re-pins THERE (`resume-gps-adopt` / `resume-gps-keep`
+  events; altitude keeps the same-floor assumption — GPS vertical is useless; residual error
+  stays absorbed by the movement-confirm machinery; the pedometer fallback keeps the old
+  assumption). Since v5.3 the gate cannot hang: a 20 s watchdog
   anchors from the best degraded bearing seen, and with no rotational reference at all (nil
   `northAngle`, no compass hardware, watchdog expiry with nothing staged) the geometry RESTARTS
   (`resume-reset` event) — frames are never joined at an arbitrary rotation.
@@ -580,7 +606,10 @@ errors (write not permitted, char not found) still fail immediately; pings never
   — as `Soteria-Report_<stamp>.md`) or **Collected map data** (survey JSONL). **NOT a
   `ShareLink`** — ShareLink+Transferable froze 10–15 s; instead `SessionReport.writeReportFile`
   writes immediately and a wrapped `UIActivityViewController` (`ActivityShareSheet`) presents
-  via `.sheet(item:)`, an `isExporting` spinner covering the gap. The entry point is a native
+  via `.sheet(item:)`, an `isExporting` spinner covering the gap. Since v1.9 both export actions
+  defer the write by one 150 ms MainActor beat: the write + sheet construction used to run in
+  the SAME runloop turn as the `isExporting` state change, so the toolbar's loading ring (which
+  replaces the share icon) never rendered and the tap looked dead. The entry point is a native
   `Menu` (not a confirmation dialog), so the toolbar share bubble expands/morphs like Sort.
 
 ### App design identity (introduced Soteria v5.0 / Inject v2.1)
@@ -667,14 +696,29 @@ errors (write not permitted, char not found) still fail immediately; pings never
   re-promotes only if the recent-only estimate independently re-passes the gate; an AR frame
   break may also revoke coordinates.
 - SOS labels use compact names (`Arthur Reich` → `A. Reich`); tapping shows the shared `BandRow`;
-  non-SOS is ID-only. Gestures live on a UIKit `MapGestureSurface` (v5.4): pan (1–2 fingers) and
-  pinch recognize SIMULTANEOUSLY (Maps dynamics — two fingers zoom and scroll at once; lifting one
-  finger keeps panning jump-free, UIPan compensates for touch-count changes), pinch zoom anchors
-  under the fingers, tap selects, double-tap resets. SwiftUI's exclusive Drag+Magnification pair
-  could do none of that (Drag pins to the FIRST touch) — don't regress to it. Gestures stay
-  incremental (only deltas — nothing accumulates at gesture boundaries); viewport state is the
-  non-observable `SurveyViewport`.
-- The map has ONE status capsule (top-left, the pose-quality label) — the operator-hint text
+  non-SOS is ID-only. Gestures live on a UIKit `MapGestureSurface` (v5.4): pan (1–2 fingers),
+  pinch, and — since v1.9 — a two-finger rotation recognize SIMULTANEOUSLY (Maps dynamics — two
+  fingers zoom and scroll at once; lifting one finger keeps panning jump-free, UIPan compensates
+  for touch-count changes), pinch zoom anchors under the fingers, tap selects, double-tap resets.
+  SwiftUI's exclusive Drag+Magnification pair could do none of that (Drag pins to the FIRST
+  touch) — don't regress to it. Gestures stay incremental (only deltas — nothing accumulates at
+  gesture boundaries); viewport state is the non-observable `SurveyViewport`. **Manual mode
+  (v1.9 twist, v1.11 pinch too):** a two-finger twist OR a pinch drops orientation into a third
+  `OrientationMode.free` via `enterManualMode()` (rotation freezes where it points —
+  `SurveyMapMotion.setRotation` zeroes the spring's chase velocity; a springing target would lag
+  the fingers AND break the twist's centroid anchor, which reuses the pinch-anchor pan
+  compensation). Twisting out of heading-up is the designed "stop following me"; plain PANNING
+  locks the viewport but does NOT change orientation mode. **Side-control slots (v1.11):** the
+  top slot swaps IN PLACE — compass arrow normally, replaced by the viewport-reset button
+  whenever `viewportTakenOver` (any zoom/pan/lock); satellite toggle stays second; there is no
+  third stacked button. The compass only toggles north-up ↔ heading-up; manual mode is entered
+  by gesture and left ONLY via reset (→ north-up; a heading-up reached by mere panning survives
+  the reset).
+- The map has TWO stacked top-left status capsules since v1.9: the pose-quality label, and under
+  it a **GPS-quality pill** (green ≤15 m hAcc / yellow ≤40 m / red worse, no fix, or >15 s stale;
+  fed by `SurveyEngine.latestGPS` — the raw latest fix, deliberately unfiltered, display-only and
+  never geometry; a 2 s periodic TimelineView keeps staleness honest when fixes simply stop
+  arriving, since nothing publishes then). The operator-hint text
   bubble ("position ambiguous", "keep walking", …) was REMOVED in v5.4.1 by request;
   `SurveyEngine.statusHint` still computes the guidance (its inputs stay live) but nothing
   renders it. While `SurveyEngine.cameraObscured` is set — ARKit reporting
@@ -714,12 +758,43 @@ errors (write not permitted, char not found) still fail immediately; pings never
   heading, map rotation, and auto-fit on a 60 Hz animation timeline — critically-damped SPRINGS
   since v5.3 (velocity carries across the stepped pose publishes; the old exponential lag pulsed),
   plus per-band display blending of victim bubbles/ellipses (≥3 m jumps and first placements still
-  snap — honesty snaps live in `SurveyEngine.smoothed`) and a faded walk-trail breadcrumb
-  (decimated to ≤400 segments). All of it is display-only and must
+  snap — honesty snaps live in `SurveyEngine.smoothed`). The faded walk-trail breadcrumb was
+  REMOVED in v1.9 by user request — `SurveyEngine.trail` still records and persists (exports,
+  straight-trail hints), nothing draws it. All of it is display-only and must
   never alter solver samples or exported poses. Auto-fit sizes to the bounding **circle** around
   the fit center, never a rotation-swept bounding box — the box's abs(cos)+abs(sin) sweep re-zoomed
   the map 4×/turn while rotating in heading-up (grid visibly "flew"); rotation must never change
   zoom, only fresh evidence or the pinch gesture (which locks the viewport) may.
+- **Satellite underlay (v1.8, multi-source + progressive since v1.10):** a glass toggle UNDER
+  the compass button (globe symbol, blue while active) draws imagery tiles beneath the grid —
+  WEB-FETCHED at display time (`SatelliteTileStore.swift`: bounded URLCache `SatelliteTiles` +
+  ~100-tile decoded LRU keyed per (source, tile), ≤6 in-flight, 20 s transient backoff, off-main
+  force-decode), NOTHING bundled, so the app stays small. Geo-referencing = GPS origin stamp +
+  `northAngle` through the SAME survey→east/north rotation as the grid (same 111 132 m/°
+  constant as `SurveyEngine.surveyPosition(of:)` — keep in lock-step); the button only appears
+  when both exist. Each tile lands via an affine from three geo-referenced corners; z chosen for
+  one tile px per DEVICE px (×3 on modern iPhones), stepped down above 60 tiles/frame.
+  **Sources (v1.10, all probed live 2026-07-26):** `SatelliteTileSource.sources(latitude:longitude:)`
+  returns preference-ordered endpoints for the origin — regional OPEN-DATA orthophotos first
+  (Bavaria DOP20 + NRW DOP via WMS-GetMap-as-XYZ emulation (`WebMercator.bbox3857`), swisstopo
+  SWISSIMAGE, basemap.at, PDOK NL; each with a coverage box + probed `maxZ` 20–21), then Esri
+  World Imagery (global, maxZ 22, regional ceiling varies: z19 Munich/Paris/Milan, z20 Berlin,
+  z21 Vienna/Zurich/Cologne/Amsterdam). **Progressive refinement:** every level from
+  min(z, 19) up to the computed z draws in order, each tile from the first source that serves
+  it — the finest available imagery wins per screen area, whatever each service's local
+  ceiling is. **"No data" arrives three ways** — 404 (basemap.at), 400 (swisstopo above max
+  LOD; all 4xx are permanent), and normal HTTP-200 JPEGs: Esri's grey "Map data not yet
+  available" placeholder AND the blank WHITE tile WMS renders off-coverage, both caught by
+  `isPlaceholder` CONTENT check (<6 KB AND ≥98 % near-uniform light-achromatic pixels;
+  validated against city/ocean/desert/glacier tiles — deliberately not a byte hash). Missing
+  keys are session-permanent, never re-fetched; a false positive (snow/cloud) only drops that
+  tile to the next source/coarser level — the safe direction. Attribution renders the joined
+  credits of all eligible sources.
+  A `systemBackground` wash (0.28 light / 0.15 dark) keeps label contrast; the METRIC GRID does
+  not draw while imagery shows (v1.11, user request — clutter over photos; the scale bar keeps
+  carrying the metric); the combined source attribution line draws bottom-center while active.
+  Display-only — never touches solver samples/poses/exports; `satelliteOn` is view-local and
+  resets on map exit (like `orientationMode`).
 - **Two hard-won SwiftUI gotchas (from the retired mesh map — apply to any live map):** (1) hold
   a physics/layout model as `@State`, never a plain `let` — the view struct re-inits on every
   scanner publish (~5 Hz) and a `let` rebuilds the model each time (the map visibly "jumps"
@@ -737,7 +812,11 @@ v4.0→v4.5 tuning history is not retold here — per-log field-test analysis li
   10 Hz off `currentFrame`); fallback `CMPedometer` + fused compass (~1–2 % drift); accelerometer
   dead reckoning rejected (drifts meters in seconds). A mid-survey AR→pedometer fallback rotates
   steps through the AR-era `northAngle` (kept, not reset). CoreLocation is display/report-only
-  (north arrow + GPS origin stamp) — NEVER victim geometry. Sensors are foreground-only: the
+  (north arrow + GPS origin stamp — since v1.7 each fix is shifted back to the survey ORIGIN
+  through the phone's survey position, stored accuracy inflated by ~2 % of the offset, so the
+  stamp no longer drifts with the walk) with ONE scoped exception since v1.7: GPS may re-pin
+  the RESUME anchor's phone position (see Session persistence) — NEVER victim geometry,
+  samples, or the live pose. Sensors are foreground-only: the
   survey freezes on `.background` (a resumed ARSession gets a new arbitrary origin — mixing
   frames silently misaligns samples); `.inactive` is allowed, and so is a Find→Inject **mode
   flip** (v6.0: the survey runs on headless — the freeze/resume guards are hoisted to
@@ -881,16 +960,21 @@ characteristic's flags (e.g. read-only → read+write on the identity char). Sym
 not permitted" — or a write succeeding in one mode and failing in the other — long after a
 firmware update. Inject mode translates `CBATTError.writeNotPermitted` into a user-actionable
 instruction (the Find-side write path ignores the error and fails silently). Fix: toggle Bluetooth
-off/on, or "Forget" the band in Settings → Bluetooth. The firmware registers the Service-Changed
-indication (`ble_svc_gatt_init()` in `app_main`) — iOS still caches aggressively, but **don't
-remove that init thinking it's redundant**; it makes the flush *more* likely on the next
-connection. Debugging a "write not permitted" the code clearly permits? Toggle Bluetooth first.
+off/on, or "Forget" the band in Settings → Bluetooth. The frozen ESP32 port registers the
+Service-Changed indication (`ble_svc_gatt_init()` in `app_main` — historical; it made the flush
+*more* likely on the next connection). The nRF52 port does NOT currently register Service-Changed
+(Bluefruit's `configServiceChanged(true)` is never called), so the toggle/Forget workaround is
+the only flush there. Debugging a "write not permitted" the code clearly permits? Toggle
+Bluetooth first.
 
 ## Hardware & power roadmap (decisions from 2026-06 — NOT yet built)
 
 > Preserved design direction; the source and status sections above win on conflicts. Roadmap
 > figures are **design targets, not measured results** — M5 duty tuning and hardware current
-> measurements must establish the real standby/SOS budget.
+> measurements must establish the real standby/SOS budget. Several steps are still written in
+> pre-freeze ESP32-C3 terms (`esp_pm`, 160 MHz/+9 dBm figures, the super mini's LED/LDO) —
+> translate to the nRF52 (Adafruit-core tickless idle via `sd_app_evt_wait()`, the AYWHP board /
+> rev A PCB) before acting on them.
 
 > **Update 2026-07-11 — PCB rev A component selection is LOCKED, with deliberate overrides of some
 > items below.** Full spec lives in `05_PCB/SoteriaBand/DESIGN.md`; that file wins on conflicts —
@@ -981,5 +1065,6 @@ once, then push wirelessly.
   `04_SoteriaInject/` was deleted 2026-07-18 when the standalone Inject app was absorbed into
   Soteria as Inject mode; its history stays in git.
 - The app's `BuildInfo.date` is a real `date`-command timestamp, not a guess.
-- The ESP32 on-board LED is **GPIO 8, active-low** — LEDC PWM (channel 0, 8-bit duty): duty 0 =
-  full on, 245 = visible dim, 255 = off.
+- Frozen ESP32 port only (historical): its on-board LED is **GPIO 8, active-low** — LEDC PWM
+  (channel 0, 8-bit duty): duty 0 = full on, 245 = visible dim, 255 = off. The nRF52 board's LED
+  is the OPPOSITE polarity (P0.15, active-HIGH — see the nRF52 gotchas).

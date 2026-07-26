@@ -92,7 +92,7 @@ final class InjectScanner: NSObject, ObservableObject {
     static let commandCharUUID  = CBUUID(string: "12345678-1234-5678-1234-56789ABCDEF2")
     static let identityCharUUID = CBUUID(string: "12345678-1234-5678-1234-56789ABCDEF3")
 
-    // Single-byte commands, mirrored in 01_Band/src/main.c.
+    // Single-byte commands, mirrored in 01_Band_nRF52/src/main.cpp.
     private static let cmdWake:    UInt8 = 0x01
     private static let cmdBlink:   UInt8 = 0x02
     private static let cmdStandby: UInt8 = 0x03

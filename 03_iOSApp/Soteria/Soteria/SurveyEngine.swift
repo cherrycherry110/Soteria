@@ -118,6 +118,11 @@ final class SurveyEngine: NSObject, ObservableObject {
     @Published private(set) var northAngle: CGFloat?
     // Best GPS fix for the survey ORIGIN (map 0,0) — export/report only.
     @Published private(set) var originGPS: CLLocation?
+    // Latest RAW fix as delivered (v1.9) — feeds the map's GPS-quality pill
+    // only. Never geometry: the origin/anchor paths above keep their own
+    // gating and this is deliberately unfiltered so the pill is honest about
+    // what the receiver is currently producing.
+    @Published private(set) var latestGPS: CLLocation?
     /// Raw survey recorder (JSONL): every packet, pose, and solver verdict.
     /// Always on while a survey runs; exported as "Collected map data" from
     /// the main share button. Exists so a real walk can be replayed offline against the
@@ -173,10 +178,13 @@ final class SurveyEngine: NSObject, ObservableObject {
     // Raw AR poses are therefore rotated/offset back into the old frame:
     // rotation comes from the compass (the old frame's north calibration is
     // persisted), translation from pinning the current spot to the last
-    // recorded phone position. The residual position error equals whatever
-    // the operator walked while the survey was frozen — the movement-confirm
-    // machinery corrects band fixes if that ever matters. Until the anchor is
-    // known, pose intake stays gated (samples log as "no-pose").
+    // recorded phone position — or, since v1.7, to a GPS-derived position
+    // when a fresh fix says the operator demonstrably moved while the survey
+    // was frozen (see resumeAnchorTarget). The residual position error is
+    // whatever walking GPS could NOT rule out — bounded by the combined fix
+    // accuracy instead of unbounded; the movement-confirm machinery corrects
+    // band fixes if that ever matters. Until the anchor is known, pose
+    // intake stays gated (samples log as "no-pose").
     // zOffset keeps ALTITUDE continuous across the re-anchor too (v1.3):
     // the new AR frame's y restarts near 0 wherever the operator resumes,
     // so without it a resumed multi-floor survey would see the same storey
@@ -200,6 +208,26 @@ final class SurveyEngine: NSObject, ObservableObject {
     private var bestResumeCompass: CGFloat?
     private var bestResumeAccuracy: CLLocationDirection?
     private static let anchorTimeout: TimeInterval = 20
+    // GPS-assisted re-anchor (v1.7). The compass re-anchor pins the resumed
+    // frame to the LAST RECORDED position — pure "reopened where they
+    // closed" faith, unbounded after a long absence. When the session
+    // carries a geo origin stamp, a fresh fix bounds it: a displacement no
+    // plausible combined fix error explains re-pins the anchor at the
+    // GPS-derived spot. Gates are deliberately conservative — GPS is
+    // 5–30 m while the restored position is EXACT whenever the operator did
+    // reopen in place, so GPS only wins where keeping the assumption would
+    // clearly be worse. GPS still never touches victim geometry, samples,
+    // or the live pose.
+    private var resumeGPSFix: CLLocation?
+    private var gpsWaitDeadline: Date?
+    private static let gpsSeedMaxAccuracy: CLLocationAccuracy = 30
+    private static let gpsSeedMaxFixAge: TimeInterval = 30
+    private static let gpsSeedMinDistance: CGFloat = 12
+    private static let gpsSeedSigmaGain: CGFloat = 2
+    // Must stay well inside anchorTimeout: at the watchdog the anchor MUST
+    // form — a GPS hold that outlived it would turn "no GPS reception"
+    // (deep indoors) into a needless geometry restart.
+    private static let gpsWaitTimeout: TimeInterval = 10
     // ~1.5 s solve passes between periodic session saves (~15 s cadence).
     private var solvesSinceSave = 0
 
@@ -406,6 +434,11 @@ final class SurveyEngine: NSObject, ObservableObject {
             ? Date().addingTimeInterval(Self.anchorTimeout) : nil
         bestResumeCompass = nil
         bestResumeAccuracy = nil
+        resumeGPSFix = nil
+        // A GPS comparison is only possible with a geo origin AND the north
+        // calibration that rotates east/north into the survey frame.
+        gpsWaitDeadline = awaitingAnchor && originGPS != nil && northAngle != nil
+            ? Date().addingTimeInterval(Self.gpsWaitTimeout) : nil
         dirty = Set(samples.keys)
     }
 
@@ -422,14 +455,24 @@ final class SurveyEngine: NSObject, ObservableObject {
               let rawHeading = pendingARHeading,
               let stagedAt = pendingARHeadingAt,
               Date().timeIntervalSince(stagedAt) < 1.5 else { return false }
+        // Hold briefly for a usable GPS fix when the session can compare one
+        // against its geo origin — the wait is bounded well inside the
+        // anchor watchdog, so a GPS-dark site just anchors the old way once
+        // the hold lapses.
+        if resumeGPSFix == nil, let wait = gpsWaitDeadline, Date() < wait {
+            return false
+        }
+        let target = resumeAnchorTarget()
         let rotation = north - compass - rawHeading
         frameAnchor = (
             rotation: rotation,
             offset: CGPoint(
-                x: phonePosition.x - (rawPos.x * cos(rotation) - rawPos.y * sin(rotation)),
-                y: phonePosition.y - (rawPos.x * sin(rotation) + rawPos.y * cos(rotation))),
+                x: target.x - (rawPos.x * cos(rotation) - rawPos.y * sin(rotation)),
+                y: target.y - (rawPos.x * sin(rotation) + rawPos.y * cos(rotation))),
             // phoneAltitude still holds the RESTORED value here — intake was
-            // gated, so the fresh frame's raw y never overwrote it.
+            // gated, so the fresh frame's raw y never overwrote it. A GPS
+            // re-pin keeps this altitude continuity too: GPS vertical is far
+            // too poor to improve on the reopen-same-floor assumption.
             zOffset: phoneAltitude - (pendingARAltitude ?? 0))
         // Continue refining the old calibration rather than starting a fresh
         // filter fight against it.
@@ -438,9 +481,35 @@ final class SurveyEngine: NSObject, ObservableObject {
         anchorDeadline = nil
         bestResumeCompass = nil
         bestResumeAccuracy = nil
+        resumeGPSFix = nil
+        gpsWaitDeadline = nil
         debugLog.event("resume-anchored",
                        detail: String(format: "%@ rot %.2f rad", detail, rotation))
         return true
+    }
+
+    /// Where the resumed frame's current spot gets pinned. Default: the last
+    /// recorded position — EXACT whenever the operator reopened in place. A
+    /// fresh GPS fix that disagrees by more than any plausible combined fix
+    /// error means the operator demonstrably moved while the survey was
+    /// frozen; then the GPS-derived position wins (its error is bounded by
+    /// the fix accuracies — the old assumption's error is not).
+    private func resumeAnchorTarget() -> CGPoint {
+        guard let fix = resumeGPSFix,
+              let origin = originGPS,
+              origin.horizontalAccuracy > 0,
+              origin.horizontalAccuracy <= Self.gpsSeedMaxAccuracy,
+              let gpsPos = surveyPosition(of: fix) else { return phonePosition }
+        let sigma = CGFloat((fix.horizontalAccuracy * fix.horizontalAccuracy
+                             + origin.horizontalAccuracy * origin.horizontalAccuracy)
+                                .squareRoot())
+        let d = hypot(gpsPos.x - phonePosition.x, gpsPos.y - phonePosition.y)
+        let gate = max(Self.gpsSeedMinDistance, Self.gpsSeedSigmaGain * sigma)
+        let adopt = d > gate
+        debugLog.event(adopt ? "resume-gps-adopt" : "resume-gps-keep",
+                       detail: String(format: "d %.1f m, sigma %.1f m, gate %.1f m",
+                                      d, sigma, gate))
+        return adopt ? gpsPos : phonePosition
     }
 
     /// A resumed survey with NO usable rotational reference between the old
@@ -465,6 +534,8 @@ final class SurveyEngine: NSObject, ObservableObject {
         anchorDeadline = nil
         bestResumeCompass = nil
         bestResumeAccuracy = nil
+        resumeGPSFix = nil
+        gpsWaitDeadline = nil
     }
 
     private func stopSensors() {
@@ -493,6 +564,7 @@ final class SurveyEngine: NSObject, ObservableObject {
         pendingBands = []
         northAngle = nil
         originGPS = nil
+        latestGPS = nil
         peakOnTrail = [:]
         relocating = []
         samples = [:]; lastSamplePos = [:]; lastSampleAt = [:]
@@ -698,6 +770,8 @@ final class SurveyEngine: NSObject, ObservableObject {
         awaitingAnchor = false
         anchorDeadline = nil
         frameAnchor = nil
+        resumeGPSFix = nil
+        gpsWaitDeadline = nil
         guard CMPedometer.isDistanceAvailable() else {
             poseQuality = .none
             return
@@ -841,7 +915,41 @@ final class SurveyEngine: NSObject, ObservableObject {
         return last.pos
     }
 
-    // MARK: Location (north + geo origin only)
+    // MARK: Location (north + geo origin + resume seed — never victim geometry)
+
+    // Site-scale equirectangular geo<->survey conversion (fine below ~1 km;
+    // the one shared constant is within 0.2 % of the true per-degree scale).
+    private static let metersPerDegree = 111_132.0
+
+    /// Survey-frame position of a GPS fix, from the geo origin stamp and the
+    /// persisted north calibration. Bearing B maps to survey angle
+    /// (northAngle − B): north (B=0) lies at northAngle, east at
+    /// northAngle − π/2 — the same convention as the map grid.
+    private func surveyPosition(of fix: CLLocation) -> CGPoint? {
+        guard let origin = originGPS, let north = northAngle else { return nil }
+        let east = (fix.coordinate.longitude - origin.coordinate.longitude)
+            * Self.metersPerDegree * cos(origin.coordinate.latitude * .pi / 180)
+        let northM = (fix.coordinate.latitude - origin.coordinate.latitude)
+            * Self.metersPerDegree
+        return CGPoint(
+            x: CGFloat(east) * sin(north) + CGFloat(northM) * cos(north),
+            y: -CGFloat(east) * cos(north) + CGFloat(northM) * sin(north))
+    }
+
+    /// The GPS coordinate of the survey ORIGIN, derived from a fix taken at
+    /// the phone's current survey position — the origin stamp must describe
+    /// (0,0), not wherever the operator happened to be walking when the most
+    /// accurate fix of the session arrived.
+    private func originCoordinate(from fix: CLLocation, phoneAt pos: CGPoint,
+                                  north: CGFloat) -> CLLocationCoordinate2D {
+        let east = Double(pos.x * sin(north) - pos.y * cos(north))
+        let northM = Double(pos.x * cos(north) + pos.y * sin(north))
+        return CLLocationCoordinate2D(
+            latitude: fix.coordinate.latitude - northM / Self.metersPerDegree,
+            longitude: fix.coordinate.longitude
+                - east / (Self.metersPerDegree
+                          * cos(fix.coordinate.latitude * .pi / 180)))
+    }
 
     private func startLocation() {
         let manager = CLLocationManager()
@@ -1371,20 +1479,64 @@ extension SurveyEngine: ARSessionDelegate {
     }
 }
 
-// MARK: - CLLocationManagerDelegate (north + geo origin only)
+// MARK: - CLLocationManagerDelegate (north + geo origin + resume seed)
 
 extension SurveyEngine: CLLocationManagerDelegate {
     nonisolated func locationManager(_ manager: CLLocationManager,
                                      didUpdateLocations locations: [CLLocation]) {
         guard let latest = locations.last else { return }
         Task { @MainActor [weak self] in
-            guard let self else { return }
-            // Keep the most ACCURATE fix as the survey-origin stamp: the
-            // survey frame's (0,0) is wherever tracking started, and this is
-            // its approximate place on Earth for the report.
-            if latest.horizontalAccuracy > 0,
-               latest.horizontalAccuracy < (self.originGPS?.horizontalAccuracy ?? .greatestFiniteMagnitude) {
-                self.originGPS = latest
+            guard let self, latest.horizontalAccuracy > 0 else { return }
+            self.latestGPS = latest
+            if self.awaitingAnchor {
+                // Resumed survey: stage the best FRESH fix for the anchor's
+                // GPS comparison. The age gate matters — Core Location
+                // replays a cached fix on startUpdatingLocation, which can
+                // describe wherever the phone last had reception, not here.
+                guard self.mode == .ar,
+                      latest.horizontalAccuracy <= Self.gpsSeedMaxAccuracy,
+                      Date().timeIntervalSince(latest.timestamp)
+                          < Self.gpsSeedMaxFixAge,
+                      latest.horizontalAccuracy
+                          < (self.resumeGPSFix?.horizontalAccuracy
+                             ?? .greatestFiniteMagnitude)
+                else { return }
+                self.resumeGPSFix = latest
+                // Both references may now exist — complete the anchor now
+                // instead of waiting for the next accurate compass event.
+                if let compass = self.bestResumeCompass,
+                   let acc = self.bestResumeAccuracy, acc < 35 {
+                    self.formResumeAnchor(compass: compass, detail: "gps+compass")
+                }
+                return
+            }
+            // Keep the most ACCURATE origin stamp: the survey frame's (0,0)
+            // approximate place on Earth, for the report and for the next
+            // resume's GPS comparison. A fix taken mid-walk is shifted back
+            // to the origin through the phone's survey position (needs the
+            // north calibration); the shift's own error (~2 % AR drift)
+            // inflates the stored accuracy so stamps stay comparable. With
+            // no calibration yet, only near-origin fixes are honest —
+            // inflated by the full offset instead.
+            guard self.phase == .running else { return }
+            let pos = self.phonePosition
+            let offset = hypot(pos.x, pos.y)
+            var coord = latest.coordinate
+            var acc = latest.horizontalAccuracy
+            if let north = self.northAngle, self.poseValid {
+                coord = self.originCoordinate(from: latest, phoneAt: pos,
+                                              north: north)
+                acc += Double(offset) * 0.02
+            } else if offset <= 10 {
+                acc += Double(offset)
+            } else {
+                return
+            }
+            if acc < (self.originGPS?.horizontalAccuracy
+                      ?? .greatestFiniteMagnitude) {
+                self.originGPS = CLLocation(
+                    coordinate: coord, altitude: 0, horizontalAccuracy: acc,
+                    verticalAccuracy: -1, timestamp: latest.timestamp)
             }
         }
     }
