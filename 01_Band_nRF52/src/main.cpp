@@ -32,7 +32,7 @@
 //        the Soteria Inject fully works (inject / clear / Open vs Injected).
 //    M6b IDENTITY OVER MESH — in ACTIVE, a band with a stored identity also
 //        broadcasts it as "BNDI" fragment adverts (13-byte header + ≤13-byte
-//        chunk, ≤8 fragments for the 96-byte identity). ACTIVE neighbours
+//        chunk, ≤15 fragments for the 192-byte identity). ACTIVE neighbours
 //        relay the fragments exactly like life packets (dedup + TTL + backoff),
 //        and Soteria reassembles them — so the rescuer sees WHO is buried
 //        even for bands reachable only through relays. Privacy: the identity
@@ -332,7 +332,11 @@ static void relayq_flush()
 }
 
 // ---- Identity storage (InternalFS / LittleFS — the NVS equivalent) -----------
-#define IDENTITY_MAX 96
+// 192 since v1.14 of the app (was 96) — room for the medical fields (blood
+// type, predispositions, emergency contact). The ceiling is the BNDI fragment
+// header: a 4-bit fragment-count field × 13-byte chunks = 195 B absolute max.
+// The frozen ESP32 port stays at 96 and silently truncates longer writes.
+#define IDENTITY_MAX 192
 #define ID_FILE      "/identity"
 #define ID_TMP_FILE  "/identity.tmp"
 #define SOS_FILE     "/sos"
@@ -537,7 +541,7 @@ static void stage_identity(const uint8_t* data, uint16_t len)
 }
 
 // ---- Identity over mesh (M6b): "BNDI" fragment adverts ------------------------
-// The 96-byte identity cannot fit a 31-byte legacy advert, so in ACTIVE the
+// The 192-byte identity cannot fit a 31-byte legacy advert, so in ACTIVE the
 // band interleaves its life beacon with IDENTITY FRAGMENT adverts and the mesh
 // relays them like life packets. Fragment mfr layout (own magic "BNDI" so the
 // life-packet parsers — both iOS apps and scan_cb's wake path — skip it):
@@ -550,7 +554,8 @@ static void stage_identity(const uint8_t* data, uint16_t len)
 //   [11]    high nibble = total fragments, low nibble = fragment index
 //   [12]    hops (0 = originator, +1 per relay — same TTL as life packets)
 //   [13..]  chunk (≤13 bytes of the pipe-delimited identity string)
-// 96 B / 13 = max 8 fragments, well inside the 4-bit total field.
+// 192 B / 13 = max 15 fragments — exactly fills the 4-bit total field, which
+// is why IDENTITY_MAX cannot grow past 192 without a fragment-format change.
 // PRIVACY: fragments are broadcast ONLY in ACTIVE — the same "sealed until a
 // rescue" policy as the GATT read, but anyone with a BLE sniffer in range can
 // read them while the SOS runs. That is the accepted cost of delivering the
@@ -565,7 +570,7 @@ static void stage_identity(const uint8_t* data, uint16_t len)
 #define IDF_OFFSET_HOPS      12
 #define IDF_OFFSET_CHUNK     13
 // One fragment airs per period (as a short train, then the advert returns to
-// the life beacon). Full identity = up to 8 fragments ≈ 10 s per broadcast
+// the life beacon). Full identity = up to 15 fragments ≈ 18 s per broadcast
 // cycle — identity is static data, so latency is fine; vitals keep priority.
 #define IDENT_FRAG_PERIOD_MS 1200
 #define IDENT_TRAIN_MS       250

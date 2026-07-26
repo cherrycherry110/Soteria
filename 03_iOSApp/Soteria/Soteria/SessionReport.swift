@@ -271,6 +271,9 @@ enum SessionReport {
             }
             parts.append(id.gender)
             if let ssn = id.ssn { parts.append("SSN \(ssn)") }
+            if let blood = id.bloodType { parts.append("blood type \(blood)") }
+            if let pre = id.predispositions { parts.append("pre-existing conditions: \(pre)") }
+            if let contact = id.emergencyContact { parts.append("emergency contact: \(contact)") }
             return parts.joined(separator: " · ")
         }
         if band.hasIdentity {

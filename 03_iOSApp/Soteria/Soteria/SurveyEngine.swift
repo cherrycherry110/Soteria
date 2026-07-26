@@ -65,6 +65,19 @@ final class SurveyEngine: NSObject, ObservableObject {
 
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var poseQuality: PoseQuality = .none
+    /// Whether the map may draw the operator ("You") marker (v1.12). After a
+    /// relaunch indoors the resume re-anchor and ARKit's warm-up can leave the
+    /// published pose wildly wrong for a while — the marker only shows once
+    /// the pose source is genuinely trustworthy: AR tracking NORMAL for ≥1 s
+    /// with any resume anchor resolved, or the pedometer fallback (coarse but
+    /// stable). A short grace bridges momentary AR dips so a fast sweep can't
+    /// flicker the marker; a frame break or a pending resume anchor drops it
+    /// instantly. Display-only — sample intake keeps its own poseValid gate.
+    @Published private(set) var posePrecise = false
+    private var preciseGoodSince: Date?
+    private var preciseBadSince: Date?
+    private static let posePreciseDwell: TimeInterval = 1.0
+    private static let posePreciseGrace: TimeInterval = 1.5
     // ARKit has reported "insufficient features" continuously for over a
     // second — in AR mode that almost always means the camera is physically
     // covered (palm, pocket, face-down on a table). Position tracking is
@@ -432,6 +445,13 @@ final class SurveyEngine: NSObject, ObservableObject {
         awaitingAnchor = !samples.isEmpty || !estimates.isEmpty || !trail.isEmpty
         anchorDeadline = awaitingAnchor
             ? Date().addingTimeInterval(Self.anchorTimeout) : nil
+        // The restored position is an assumption until the anchor confirms
+        // it — hide the "You" marker rather than show a guess.
+        if awaitingAnchor {
+            posePrecise = false
+            preciseGoodSince = nil
+            preciseBadSince = nil
+        }
         bestResumeCompass = nil
         bestResumeAccuracy = nil
         resumeGPSFix = nil
@@ -552,6 +572,9 @@ final class SurveyEngine: NSObject, ObservableObject {
 
     private func resetData() {
         poseQuality = .none
+        posePrecise = false
+        preciseGoodSince = nil
+        preciseBadSince = nil
         cameraObscured = false
         cameraBlockedSince = nil
         phonePosition = .zero
@@ -606,6 +629,7 @@ final class SurveyEngine: NSObject, ObservableObject {
         session.run(config)
         arSession = session
         poseQuality = .arLimited      // until tracking reports normal
+        updatePosePrecision()
     }
 
     /// 10 Hz poll instead of the 60 Hz frame delegate: survey geometry
@@ -650,8 +674,10 @@ final class SurveyEngine: NSObject, ObservableObject {
             poseValid = false
             cameraBlockedSince = nil
             if cameraObscured { cameraObscured = false }
+            updatePosePrecision()
             return
         }
+        updatePosePrecision()
         let t = frame.camera.transform
         // Map frame: x = AR world x, y = −(AR world z) — the horizontal
         // plane of the gravity-aligned session, "forward at start" up.
@@ -774,10 +800,12 @@ final class SurveyEngine: NSObject, ObservableObject {
         gpsWaitDeadline = nil
         guard CMPedometer.isDistanceAvailable() else {
             poseQuality = .none
+            updatePosePrecision()
             return
         }
         poseQuality = .pedometer
         poseValid = true
+        updatePosePrecision()
 
         // Frame continuity: the AR survey frame's axes are arbitrary
         // ("forward at start"), while compass headings are north-referenced.
@@ -840,6 +868,40 @@ final class SurveyEngine: NSObject, ObservableObject {
         if poseQuality != quality { poseQuality = quality }
     }
 
+    // Re-derives `posePrecise` from the current pose quality. Runs on every
+    // AR poll (and on pose-source changes), publishes only on real flips.
+    private func updatePosePrecision() {
+        let now = Date()
+        let precise: Bool
+        switch poseQuality {
+        case .arGood:
+            preciseBadSince = nil
+            let since = preciseGoodSince ?? now
+            preciseGoodSince = since
+            precise = posePrecise
+                || now.timeIntervalSince(since) >= Self.posePreciseDwell
+        case .arLimited:
+            preciseGoodSince = nil
+            if posePrecise {
+                let since = preciseBadSince ?? now
+                preciseBadSince = since
+                precise = now.timeIntervalSince(since) < Self.posePreciseGrace
+            } else {
+                preciseBadSince = nil
+                precise = false
+            }
+        case .pedometer:
+            preciseGoodSince = nil
+            preciseBadSince = nil
+            precise = true
+        case .none:
+            preciseGoodSince = nil
+            preciseBadSince = nil
+            precise = false
+        }
+        if posePrecise != precise { posePrecise = precise }
+    }
+
     private func updatePosition(_ pos: CGPoint, publish: Bool = true) {
         let now = Date().timeIntervalSinceReferenceDate
         // A physically impossible hop between consecutive poses is ARKit
@@ -891,6 +953,11 @@ final class SurveyEngine: NSObject, ObservableObject {
         trail = []
         poseHistory = []
         frameBrokeAt = Date()
+        // The pose just teleported — whatever trust the "You" marker had is
+        // void until tracking proves itself again.
+        posePrecise = false
+        preciseGoodSince = nil
+        preciseBadSince = nil
     }
 
     /// Phone position at a packet's ARRIVAL time, interpolated from the pose

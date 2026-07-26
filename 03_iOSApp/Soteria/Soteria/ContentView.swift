@@ -16,8 +16,8 @@ import UIKit
 enum BuildInfo {
     // Version counter reset 2026-07-18: ALPHA 6.2.1 → BETA 1.0 (user call).
     static let stage   = "BETA"
-    static let version = "1.11"
-    static let date    = "2026-07-26 17:59"
+    static let version = "1.14"
+    static let date    = "2026-07-26 20:47"
 }
 
 /// The two surfaces of the merged app. Find = the rescuer surface (band
@@ -137,6 +137,13 @@ struct ContentView: View {
     // InjectModeView — so the Inject band list and its GATT queue survive
     // mode flips.
     @State private var appMode: AppMode = .find
+    // Depth-push mode transition (BETA 1.13, design handoff
+    // `mode_transition_depth_push` 1d): when the flip happened. Stamped by
+    // `modeBinding` BEFORE appMode changes so the incoming surface's
+    // depthEntrance wrappers mount seeing a fresh flip; nil until the first
+    // switch, so launch never plays the entrance.
+    @State private var modeFlipAt: Date?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var injectScanner = InjectScanner()
     // Inject-form drafts, keyed by peripheral id. Owned here for the same
     // reason: a half-typed wearer form must survive a peek at the Find list.
@@ -163,7 +170,7 @@ struct ContentView: View {
     // each countdown tick so ring flash and haptic stay exactly
     // synchronous; 0 = no hold (or released → the ladder fades). Owned
     // here — not by the dome — because the ladder lights the BACKDROP's
-    // ring bands (SOSCountdownLadder in findBackground). Deliberately a
+    // ring bands (SOSCountdownLadder in modeBackdropBase). Deliberately a
     // reference type in plain @State (v1.2.2): ContentView must NOT observe
     // it, or every tick would re-render the whole Find surface, band list
     // included, in the very frame the click fires — see SOSHoldState.
@@ -221,17 +228,69 @@ struct ContentView: View {
     private var isSendingSOS: Bool { scanner.busyCount > 0 }
     private var hasSOSBand: Bool { scanner.bands.contains(where: \.isEmergency) }
 
+    /// The mode switch, intercepted so a flip always runs as the depth-push
+    /// transition: the flip moment is stamped first (same transaction — the
+    /// incoming surface must mount already knowing it), then the change is
+    /// animated so the surface transitions engage. Reduce Motion swaps the
+    /// whole choreography for a plain 300 ms crossfade (no stamp → no
+    /// stagger), per the handoff. A second flip mid-transition retargets
+    /// through the same path.
+    private var modeBinding: Binding<AppMode> {
+        Binding(
+            get: { appMode },
+            set: { newMode in
+                guard newMode != appMode else { return }
+                if !reduceMotion { modeFlipAt = Date() }
+                withAnimation(.easeInOut(duration: 0.3)) { appMode = newMode }
+            })
+    }
+
     var body: some View {
-        Group {
+        // The root GeometryReader measures the FULL window (bounds + safe
+        // areas) from OUTSIDE the mode transitions and feeds it to the
+        // window-anchored pattern overlays via `soteriaWindowSize`.
+        GeometryReader { geo in
+        // ZStack (not Group) so both surfaces can overlap during the
+        // depth-push crossover, with Find explicitly in FRONT: it pushes
+        // past the camera on exit and lands over the receding Inject
+        // surface on return — the handoff's depth model. The backdrop base
+        // is declared FIRST (behind both surfaces) and carries no
+        // .transition: it must stay full-screen and motionless through a
+        // flip (v1.13.2 — see modeBackdropBase).
+        //
+        // The whole ZStack expands to the window HERE, outside any
+        // transition: `.ignoresSafeArea()` INSIDE a transitioning subtree
+        // under-resolves by the safe-area insets while both surfaces
+        // coexist (video-measured on device in v1.13/v1.13.1: white strips
+        // at both screen edges, healing in a snap when the transition
+        // finalized). Pre-expanded at the root, the surfaces are laid out
+        // at the full window at ALL times — there is no expansion left to
+        // fail and no layout heal at transition end. The NavigationStacks
+        // inside re-derive their bar/content safe areas from UIKit window
+        // geometry, so their layout is unchanged (verified pixel-identical
+        // against v1.13.1 outside transitions). `.container` only: the
+        // KEYBOARD region must stay respected or the Inject form loses its
+        // keyboard avoidance (the window-anchored backdrops don't care —
+        // they pin to the true window frame either way).
+        ZStack {
+            modeBackdropBase
             switch appMode {
             case .find:
                 findBody
+                    .depthSurfaceEntrance(.find)
+                    .zIndex(1)
+                    .transition(reduceMotion ? .opacity : DepthPush.findSurface)
             case .inject:
                 InjectModeView(scanner: injectScanner,
-                               mode: $appMode,
+                               mode: modeBinding,
                                drafts: $injectDrafts)
+                    .depthSurfaceEntrance(.inject)
+                    .zIndex(0)
+                    .transition(reduceMotion ? .opacity : DepthPush.injectSurface)
             }
         }
+        .ignoresSafeArea(.container)
+        .environment(\.modeFlipDate, modeFlipAt)
         .onChange(of: appMode) { _, newMode in
             guard newMode == .inject else { return }
             // First entry starts the Inject-side scanner; afterwards a no-op.
@@ -276,6 +335,17 @@ struct ContentView: View {
                 }
             }
         }
+        // Size + insets always sum to the window height, even while the
+        // keyboard inflates the bottom inset — the injected value only
+        // changes on a real window-size change (rotation, iPad resize).
+        .environment(\.soteriaWindowSize,
+                     CGSize(width: geo.size.width
+                                + geo.safeAreaInsets.leading
+                                + geo.safeAreaInsets.trailing,
+                            height: geo.size.height
+                                + geo.safeAreaInsets.top
+                                + geo.safeAreaInsets.bottom))
+        }
     }
 
     /// Find mode — the original Soteria rescuer surface. The top-left
@@ -283,13 +353,21 @@ struct ContentView: View {
     private var findBody: some View {
         NavigationStack {
             contentWithViewSwitch
+                // The navigation container must NOT paint its default opaque
+                // background: the mode backdrop lives BEHIND this surface at
+                // the root of `body` since v1.13.2 (so it can hold still
+                // through mode flips) and has to show through.
+                .containerBackground(Color.clear, for: .navigation)
                 // No navigation title (v6.0.5): the top-left AppModeSwitcher
                 // bubble already names the mode; a large title would repeat
                 // it. Inline mode keeps the bar from reserving title space.
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
+                    // The whole toolbar row is stagger index 0 of the
+                    // depth-push entrance (every bubble rises together).
                     ToolbarItem(placement: .topBarLeading) {
-                        AppModeSwitcher(mode: $appMode)
+                        AppModeSwitcher(mode: modeBinding)
+                            .depthEntrance(0, mode: .find)
                     }
                     ToolbarItemGroup(placement: .topBarTrailing) {
                         // (BETA 1.1: the SOS trigger is no longer up here — it
@@ -297,6 +375,7 @@ struct ContentView: View {
                         if viewMode == .list {
                             // Sorting only applies to the list.
                             BandSortMenu(sortOption: $sortOption)
+                                .depthEntrance(0, mode: .find)
                         }
                         // Morphs open from the toolbar bubble like the share and
                         // SOS controls; the confirm lives inside it. Clearing
@@ -322,6 +401,7 @@ struct ContentView: View {
                         .menuOrder(.fixed)
                         .tint(.primary)
                         .accessibilityLabel("Refresh list")
+                        .depthEntrance(0, mode: .find)
                         // One share entry point for the people report and the
                         // raw collected map data. Both write immediately, then
                         // present the wrapped system share sheet. Rightmost by
@@ -353,6 +433,7 @@ struct ContentView: View {
                         .tint(.primary)
                         .disabled((scanner.bands.isEmpty && !survey.debugLog.hasData) || isExporting)
                         .accessibilityLabel("Share report or collected map data")
+                        .depthEntrance(0, mode: .find)
                     }
                 }
                 .sheet(item: $exportedReport,
@@ -391,6 +472,10 @@ struct ContentView: View {
                     onActivate: { activateSOS() }
                 )
                 .ignoresSafeArea()
+                // Bottom controls enter LAST in the depth push (rising from
+                // below, 880 ms after the flip); on exit and on every
+                // within-Find change the existing behavior is untouched.
+                .depthBottomEntrance()
                 .zIndex(5)
                 .transition(.opacity)
             }
@@ -413,6 +498,9 @@ struct ContentView: View {
                 .accessibilityLabel(viewMode == .list ? "Show localization map" : "Show band list")
                 .padding(.trailing, 16)
                 .padding(.bottom, 12)
+                // Trails the dome by 250 ms so the two bottom controls arrive
+                // as a sequence, not one block (v1.14 user request).
+                .depthBottomEntrance(delay: 1.13)
                 .transition(.scale.combined(with: .opacity))
                 .zIndex(10)
             }
@@ -519,67 +607,103 @@ struct ContentView: View {
         }
     }
 
-    /// Find backdrop + the SOS overlays: the hold-countdown band ladder and
-    /// the post-send ring cascade (each renders nothing while inactive; a
-    /// completed hold zeroes `sosHoldRungs` and sets `sosRadiateStart` in
-    /// the same tick, so the ladder's 0.25 s fade-out IS the hand-off into
-    /// the cascade). One definition so the list, empty, and status surfaces
-    /// can't drift apart.
-    private var findBackground: some View {
+    /// The mode backdrops + Find's SOS overlays (the hold-countdown band
+    /// ladder and the post-send ring cascade — each renders nothing while
+    /// inactive; a completed hold zeroes `sosHoldRungs` and sets
+    /// `sosRadiateStart` in the same tick, so the ladder's 0.25 s fade-out
+    /// IS the hand-off into the cascade).
+    ///
+    /// Mounted ONCE at the root of `body`, BEHIND both mode surfaces and
+    /// outside their transitions (v1.13.2): a backdrop that rides the
+    /// depth-push scaled with its surface, revealing bare white window
+    /// around its edges, and its `.ignoresSafeArea()` under-resolved inside
+    /// the transitioning subtree — the user-reported white stripes. Out
+    /// here it is full-screen and motionless from the first frame of every
+    /// flip; only a crossfade swaps Find's rings for Inject's glow. The
+    /// Find layer stays at full opacity underneath (both backdrops are
+    /// opaque), so the mid-fade blend can never show through to white.
+    private var modeBackdropBase: some View {
         ZStack {
             SoteriaBackdrop(mode: .find)
             SOSCountdownLadder(hold: sosHold)
             SOSRingCascade(startedAt: sosRadiateStart)
+            SoteriaBackdrop(mode: .inject)
+                .opacity(appMode == .inject ? 1 : 0)
         }
+        .animation(reduceMotion ? .easeInOut(duration: 0.3)
+                                : DepthPush.ease(0.55),
+                   value: appMode)
     }
 
     private var bandsList: some View {
-        ZStack {
-            findBackground
+        let sos = sosBands
+        let stby = standbyBands
+        let unreach = unreachableBands
+        // Depth-push stagger indices: a running top-to-bottom count over
+        // what is actually on screen (headers + rows), continuing from the
+        // toolbar row's index 0.
+        let sosHeaderIdx = 1
+        let sosRowBase = sosHeaderIdx + (sos.isEmpty ? 0 : 1)
+        let stbyHeaderIdx = sosRowBase + (showSOSSection ? sos.count : 0)
+        let stbyRowBase = stbyHeaderIdx + (stby.isEmpty ? 0 : 1)
+        let unreachHeaderIdx = stbyRowBase + (showStandbySection ? stby.count : 0)
+        let unreachRowBase = unreachHeaderIdx + (unreach.isEmpty ? 0 : 1)
+        // The mode backdrop lives at the root of `body` (modeBackdropBase),
+        // behind this surface — the ScrollView draws over it.
+        return ZStack {
             ScrollView {
                 LazyVStack(spacing: 12) {
-                    if !sosBands.isEmpty {
+                    if !sos.isEmpty {
                         // Text-only header, matching Inject mode's SOS
                         // section — no "sos" symbol (user request there).
                         SoteriaSectionHeader(title: "SOS",
-                                             count: sosBands.count,
+                                             count: sos.count,
                                              color: SoteriaDesign.emergency,
                                              isExpanded: $showSOSSection)
+                            .depthEntrance(sosHeaderIdx, mode: .find)
                         if showSOSSection {
-                            ForEach(sosBands) { band in
+                            ForEach(Array(sos.enumerated()),
+                                    id: \.element.id) { offset, band in
                                 bandRow(for: band).soteriaBandBubble()
+                                    .depthEntrance(sosRowBase + offset, mode: .find)
                             }
                         }
                     }
 
-                    if !standbyBands.isEmpty {
+                    if !stby.isEmpty {
                         // Blue per the palette (STBY is operational, not
                         // lost); also hosts INJECT-state bands — see the
                         // grouping comment on `standbyBands`.
                         SoteriaSectionHeader(title: "STBY",
-                                             count: standbyBands.count,
+                                             count: stby.count,
                                              color: SoteriaDesign.normal,
                                              isExpanded: $showStandbySection)
+                            .depthEntrance(stbyHeaderIdx, mode: .find)
                         if showStandbySection {
-                            ForEach(standbyBands) { band in
+                            ForEach(Array(stby.enumerated()),
+                                    id: \.element.id) { offset, band in
                                 bandRow(for: band).soteriaBandBubble()
+                                    .depthEntrance(stbyRowBase + offset, mode: .find)
                             }
                         }
                     }
 
-                    if !unreachableBands.isEmpty {
+                    if !unreach.isEmpty {
                         // Plain-text collapsible header (v1.2.1) — same
                         // design as Inject's section headers; grey =
                         // unreachable per the semantic palette.
                         SoteriaSectionHeader(title: "Unreachable",
                                              icon: "wifi.slash",
-                                             count: unreachableBands.count,
+                                             count: unreach.count,
                                              color: SoteriaDesign.unavailable,
                                              isExpanded: $showUnreachable)
+                            .depthEntrance(unreachHeaderIdx, mode: .find)
 
                         if showUnreachable {
-                            ForEach(unreachableBands) { band in
+                            ForEach(Array(unreach.enumerated()),
+                                    id: \.element.id) { offset, band in
                                 bandRow(for: band).soteriaBandBubble()
+                                    .depthEntrance(unreachRowBase + offset, mode: .find)
                             }
                         }
                     }
@@ -612,7 +736,6 @@ struct ContentView: View {
 
     private var statusView: some View {
         ZStack {
-            findBackground
             ContentUnavailableView(
                 stateLabel,
                 systemImage: "antenna.radiowaves.left.and.right.slash",
@@ -623,7 +746,6 @@ struct ContentView: View {
 
     private var emptyView: some View {
         ZStack {
-            findBackground
             ContentUnavailableView(
                 "Searching for bands…",
                 systemImage: "dot.radiowaves.left.and.right",
@@ -1089,6 +1211,23 @@ struct BandRow: View {
                 if let ssn = identity.ssn {
                     Label("SSN \(ssn)", systemImage: "person.text.rectangle")
                         .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                // Medical fields 6–8 (v1.14) — each renders only when the
+                // wearer's identity actually carries it.
+                if let blood = identity.bloodType {
+                    Label("Blood \(blood)", systemImage: "drop.fill")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                if let predispositions = identity.predispositions {
+                    Label(predispositions, systemImage: "cross.case.fill")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                if let contact = identity.emergencyContact {
+                    Label(contact, systemImage: "phone.fill")
+                        .font(.caption)
                         .foregroundStyle(.secondary)
                 }
                 if !band.canConnect {

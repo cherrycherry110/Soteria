@@ -407,11 +407,23 @@ struct SurveyMapView: View {
     }
 
     private func updateFit(size: CGSize, frameInterval: TimeInterval,
-                           visible: [BandLocationEstimate]) {
+                           visible: [BandLocationEstimate], phoneShown: Bool) {
         viewport.size = size
         guard !viewport.locked else { return }
-        var minX = motion.phonePosition.x - 2, maxX = motion.phonePosition.x + 2
-        var minY = motion.phonePosition.y - 2, maxY = motion.phonePosition.y + 2
+        // An untrusted pose is excluded from the fit as well as from drawing
+        // (v1.12) — a jumping position would drag the camera around even with
+        // the bubble hidden. Frame the estimates alone; with nothing else to
+        // frame, keep the current viewport.
+        var minX: CGFloat, maxX: CGFloat, minY: CGFloat, maxY: CGFloat
+        if phoneShown {
+            minX = motion.phonePosition.x - 2; maxX = motion.phonePosition.x + 2
+            minY = motion.phonePosition.y - 2; maxY = motion.phonePosition.y + 2
+        } else if let seed = visible.first?.position {
+            minX = seed.x; maxX = seed.x
+            minY = seed.y; maxY = seed.y
+        } else {
+            return
+        }
         func include(_ p: CGPoint, margin: CGFloat = 0) {
             minX = min(minX, p.x - margin); maxX = max(maxX, p.x + margin)
             minY = min(minY, p.y - margin); maxY = max(maxY, p.y + margin)
@@ -425,7 +437,8 @@ struct SurveyMapView: View {
         // Heading-up behaves like a navigation map: rotate around the phone,
         // not around a distant victim/bounds midpoint. The scale still fits
         // all current evidence where practical.
-        let targetCenter = orientationMode == .headingUp ? motion.phonePosition : boundsCenter
+        let targetCenter = orientationMode == .headingUp && phoneShown
+            ? motion.phonePosition : boundsCenter
         // Fit the bounding CIRCLE around the center, not the rotation-swept
         // bounding box: the box's abs(cos)+abs(sin) sweep re-zoomed the map
         // four times per full turn while the operator rotated in heading-up
@@ -500,7 +513,8 @@ struct SurveyMapView: View {
                     // hidden bands keep their display-blend state, so leaving
                     // solo doesn't snap them from stale positions.
                     motion.prune(keeping: Set(visible.map(\.id)))
-                    updateFit(size: size, frameInterval: dt, visible: drawn)
+                    updateFit(size: size, frameInterval: dt, visible: drawn,
+                              phoneShown: survey.posePrecise)
                     drawSatellite(context: context, size: size,
                                   bottomInset: bottomInset)
                     // The metric grid is the abstract-canvas reference; over
@@ -511,7 +525,13 @@ struct SurveyMapView: View {
                     }
                     drawEstimates(context: context, now: now, dt: dt,
                                   visible: drawn, bandsByID: byID)
-                    drawPhone(context: context)
+                    // The "You" marker only draws while the pose source is
+                    // trusted (v1.12) — after an indoor relaunch the pose can
+                    // jump wildly until the resume anchor resolves and ARKit
+                    // tracks normally; a marker there would be a guess.
+                    if survey.posePrecise {
+                        drawPhone(context: context)
+                    }
                     drawScaleBar(context: context, size: size,
                                  bottomInset: bottomInset)
                 }

@@ -18,7 +18,8 @@ collapsed buildings.
   into `01_Band_nRF52/` + the app only**; the frozen ESP32 port simply falls behind.
 - **Soteria** (`03_iOSApp/Soteria/`): the ONE iOS app, with two modes switched via the top-left
   navigation title. **Find mode** = rescuer surface (band list, global SOS, find-me ping,
-  localization map). **Inject mode** = setup surface (writes name/birthday/gender/SSN over BLE,
+  localization map). **Inject mode** = setup surface (writes name/birthday/gender/SSN/blood
+  type/predispositions/emergency contact over BLE,
   categorizes bands Open vs Injected, wipes, pings; refuses to inject during SOS). The former
   standalone **Soteria Inject** app (`04_SoteriaInject/`) was absorbed as Inject mode on
   2026-07-18 (Soteria v6.0) and its directory deleted — recoverable from git before that date.
@@ -46,7 +47,8 @@ history is authoritative from 2026-07-13 onward** (see Repo conventions).
                             #  SignalScale + BuildInfo), BLEScanner (Find-side), InjectView
                             #  (Inject UI + IdentityDraft), InjectScanner (Inject-side),
                             #  SurveyEngine, BandLocator, SurveyMapView, SurveyLog,
-                            #  SessionReport, SessionStore, SoteriaDesign,
+                            #  SessionReport, SessionStore, SoteriaDesign, ModeTransition
+                            #  (depth-push mode-flip animation),
                             #  BandLiveActivityController, Info.plist (UIBackgroundModes ONLY).
                             #  SoteriaWidgets/ = SECOND TARGET (Live Activity widget):
                             #  BandLiveActivity.swift, SoteriaWidgetsBundle.swift (@main
@@ -126,8 +128,12 @@ from mixed-fleet mesh tests (they would relay/parse the old layout as garbage).
 
 Identity: **read** only in ACTIVE (else ATT "read not permitted" — sealed until a rescuer
 wakes the band); **write** accepted in STANDBY/INJECT, refused in ACTIVE; zero-length clears; max
-`IDENTITY_MAX` (96 B; the ESP buffer is `IDENTITY_MAX + 1`, so payload + NUL terminator both
-fit). Writes commit before runtime state changes (ESP32: NVS `namespace="band",
+`IDENTITY_MAX` — **192 B on the nRF52 + app since app v1.14** (was 96; the ceiling is the BNDI
+fragment header's 4-bit fragment-count field: 15 × 13 B chunks — don't raise past 192 without a
+fragment-format change). The frozen ESP32 port stays at 96 (its buffer is `IDENTITY_MAX + 1`, so
+payload + NUL both fit) and **silently truncates longer writes, possibly mid-field** — the first
+post-freeze contract divergence; don't inject the new long identities into still-flashed ESP32
+boards. Writes commit before runtime state changes (ESP32: NVS `namespace="band",
 key="identity"`, GATT error + old value kept on failure; nRF52: verified temp-file replacement
 `/identity.tmp` → `/identity`, interrupted renames recover on boot, a failed commit leaves INJECT
 visible for retry) and, from INJECT, drop to STANDBY.
@@ -300,10 +306,11 @@ usbmodem device attached — plug in one at a time, or pass `--upload-port`.
   and overflows on raw 18-bit samples ≥ 2^16.
 - **M6 done** — mesh relay; extended the mfr payload 12 → 19 bytes.
 - **M6b done — identity over the mesh.** An ACTIVE band with stored identity also broadcasts
-  **"BNDI" fragment adverts** (own magic; ≤13-byte identity chunks, 96 B → ≤8 fragments, version
+  **"BNDI" fragment adverts** (own magic; ≤13-byte identity chunks, 192 B → ≤15 fragments —
+  exactly filling the 4-bit total field, so 192 is the hard identity ceiling; version
   bumped per write): `[6..8]` originator id, `[9]` boot id, `[10]` identity version,
   `[11]` total<<4|index, `[12]` hops, `[13..]` chunk.
-  One per ~1.2 s as a 250 ms train (lowest priority). Relayed like life
+  One per ~1.2 s as a 250 ms train (lowest priority) — a full 15-fragment cycle ≈ 18 s. Relayed like life
   packets (same TTL/backoff; dedup key 0xF000|ver<<4|idx folded into the seq field); dedup
   expiry **30 s** lets stable-keyed fragments re-relay for phones arriving mid-rescue. The Find
   scanner reassembles them (GATT read stays authoritative when direct); the Inject scanner
@@ -426,6 +433,54 @@ The app:
   to it. Find mode's share menu sits RIGHTMOST in the top-right toolbar group (after refresh,
   v6.0.4 — it was top-left before the switcher took that slot). Body is
   `Group { switch appMode { … } }`; each mode keeps its own NavigationStack, toolbar, and alerts.
+- **Depth-push flip animation (BETA 1.13, `design_handoff_mode_transition_depth_push` 1d;
+  `ModeTransition.swift`; reworked 1.13.2):** the mode flip is no longer a hard cut — the
+  outgoing surface's CONTENT scales toward the camera (Find out 1.0→1.14; Inject out recedes
+  1.0→0.9), blurs and fades as one unit; the incoming content lands from 0.9 with a ~300 ms
+  delay; its toolbar bubbles, section headers, and band bubbles then stagger in top-to-bottom
+  (`.depthEntrance(index:mode:)`, toolbar row = index 0, index capped at 11), Find's SOS dome +
+  map switch last (`.depthBottomEntrance(delay:)`, +170 pt rise; dome at 880 ms, map switch
+  trailing at 1130 ms — the +250 ms is a v1.14 user request, don't re-sync them). The mode
+  BACKDROPS do NOT
+  ride the surfaces (1.13.2, user report — scaled backdrops revealed bare white window at the
+  screen edges): they live in **`modeBackdropBase`**, the FIRST root-ZStack layer with no
+  `.transition`, full-bleed and motionless through every flip; the Inject glow crossfades over
+  the always-opaque Find layer (0.55 s ease — bottom layer stays opacity 1 so the mid-fade can
+  never blend through to white), and `SOSCountdownLadder` + `SOSRingCascade` live there with the
+  backdrop whose rings they brighten. Load-bearing details: (a) flips go through ContentView's
+  **`modeBinding`**, which stamps `modeFlipAt` BEFORE `appMode` in the same transaction (the
+  `\.modeFlipDate` environment tells `DepthEntrance` wrappers a mount belongs to a flip;
+  launch/scrolled-in/map↔list mounts see no fresh stamp and appear in place, ≤1.5 s window) —
+  setting `$appMode` directly would skip the whole choreography; (b) `body`'s root is a
+  **ZStack** (not Group) with Find at `zIndex(1)` — Find is the FRONT layer of the depth
+  metaphor in both directions, don't revert; (c) entrance/exit identity modifiers persist on
+  the settled view, so they must stay visually inert (`scaleEffect(1)`/`blur(0)`); (d) Reduce
+  Motion replaces everything with a plain 300 ms crossfade (no stamp → no stagger/landing). On
+  exit the dome/map switch just ride the outgoing surface and every within-mode transition
+  (`.opacity` dome, `.scale` map switch) is untouched.
+  **(e) Three hard-won 1.13.x transition mechanics (each fixed a user-visible glitch — don't
+  regress any):**
+  (1) *Root-level safe-area expansion.* `.ignoresSafeArea()` INSIDE the transitioning subtree
+  under-resolves by the safe-area insets while both surfaces coexist (video-measured on device:
+  ~34 pt short at the bottom, white strips both edges, snapping when the transition finalized).
+  The root ZStack in `body` therefore carries the ONE `.ignoresSafeArea(.container)` — outside
+  any transition — so both surfaces are laid out at the full window at all times (the
+  NavigationStacks re-derive bar/content safe areas from UIKit geometry; verified
+  pixel-identical). `.container`, NOT the no-arg default: the default also ignores the KEYBOARD
+  region, which would kill the Inject form's keyboard avoidance. Don't move the expansion back
+  inside the surfaces.
+  (2) *No geometry in the insertion transition.* SwiftUI finalizes a combined `AnyTransition`
+  when its SHORTEST member animation completes: with fade 0.7 s + scale 0.85/0.90 s the incoming
+  surface snapped from scale ≈0.97 to 1.0 in one frame ~0.85 s in (measured: 31 px toolbar
+  jump). Insertions are now opacity-ONLY; the landing scale/blur runs in `depthSurfaceEntrance`
+  (state-driven `withAnimation`, same gate as `DepthEntrance`), which no finalization can cut
+  short. The removal keeps its combined exit but all its animations END at the same instant.
+  (3) *Transparent navigation containers.* Both NavigationStacks carry
+  `.containerBackground(Color.clear, for: .navigation)` — without it the container paints
+  opaque `systemBackground` over the root backdrop layer.
+  `WindowAnchoredPattern`/`\.soteriaWindowSize` (v1.13.1, SoteriaDesign.swift) remain on the
+  backdrop/ring overlays as defense-in-depth (identity when layout is healthy) and still cover
+  the survey map's own in-surface `SoteriaBackdrop()` during a flip-from-map.
 - ContentView owns everything that must survive a flip: both scanners (`@StateObject`), the
   `SurveyEngine`, and the Inject form drafts (`injectDrafts: [UUID: IdentityDraft]`, passed as a
   `@Binding` — half-typed wearer forms survive Find↔Inject flips). Cosmetic Inject state
@@ -556,7 +611,7 @@ errors (write not permitted, char not found) still fail immediately; pings never
   holding counts 3-2-1 on the dome with a **heavy Taptic impact per tick**, a slight
   0.97 press scale, and the **hold-countdown "Band Ladder"** (BETA 1.2, from
   `design_handoff_sos_countdown` 5b): `SOSCountdownLadder` (SoteriaDesign.swift, mounted in
-  `findBackground` between backdrop and cascade) locks the three OUTER backdrop ring bands in
+  `modeBackdropBase` between backdrop and cascade) locks the three OUTER backdrop ring bands in
   brighter (red @ 0.22, × 1.5 dark) one per countdown tick — 0.12 s switch-on fade, bands STAY
   lit, all fade together over 0.25 s on early release. **Timing (v1.2.1, supersedes the
   handoff's 0.4/1.4/2.4 s): bands light ON the countdown ticks**, because the user wants ring
@@ -664,7 +719,14 @@ errors (write not permitted, char not found) still fail immediately; pings never
   and `SurveyEngine.start(scanner:)` runs automatically on first entry. Switching to the list
   preserves running evidence; Refresh clears it; loss/reset of the final SOS band returns to the
   list and freezes the survey (report/data stay exportable). Visuals: red person bubbles, blue
-  `iphone` rescuer bubble; sizes scale with clamped `sqrt(zoom)`; node radius 14 pt since v1.5
+  `iphone` rescuer bubble — the rescuer ("You") bubble draws ONLY while
+  `SurveyEngine.posePrecise` (v1.12, user request — after an indoor relaunch the pose jumps
+  wildly until trust is re-established): AR tracking normal ≥1 s with any resume anchor
+  resolved, or the pedometer fallback; 1.5 s grace bridges momentary AR dips, and a frame
+  break or pending resume anchor drops it instantly (display-only — sample intake keeps its
+  own `poseValid` gate; while hidden, the auto-fit frames the estimates alone or keeps the
+  last viewport, and heading-up centering falls back to the bounds center); sizes scale with
+  clamped `sqrt(zoom)`; node radius 14 pt since v1.5
   (was 18 — user found the map cluttered), 95 % ellipses deliberately FAINT (fill 0.06 / stroke
   0.32 — at the old 0.13/0.65 overlapping ellipses painted the map solid red). Under each bubble:
   the name, then the ± search radius (primary colour), then — multi-floor only — the ▲/▼ floor
@@ -913,10 +975,12 @@ v4.0→v4.5 tuning history is not retold here — per-log field-test analysis li
 ### Inject mode (`InjectView.swift` + `InjectScanner.swift`)
 
 - No SOS button — the setup surface. Per-band expandable row: First/Last Name, Birthday, Gender,
-  and an optional Social No. (SSN) form; the form **stays hidden until the band confirms INJECT
-  state** (only "Start Injection" before). The top-bar refresh is a morphing `Menu` (bubble grows
-  from the toolbar), not a modal alert — matching Find mode; the per-band clear/reset stay
-  second-confirmation alerts. Its SSN feeds the optional 5th identity wire field. Refresh clears
+  plus optional Social No. (SSN), Blood Type (menu picker, "Unknown" default), Predispositions
+  (Vorerkrankungen — free text) and Emergency Contact (free text, name + number) — the four
+  optional fields feed identity wire fields 5–8 (v1.14); the form **stays hidden until the band
+  confirms INJECT state** (only "Start Injection" before). The top-bar refresh is a morphing
+  `Menu` (bubble grows from the toolbar), not a modal alert — matching Find mode; the per-band
+  clear/reset stay second-confirmation alerts. Refresh clears
   the scanner and row expansion but keeps `injectDrafts` (owned by ContentView).
 - Buttons by state: **STANDBY** → "Start Injection" (`CMD_INJECT`). **INJECT** → "Cancel"
   (`CMD_STANDBY`) + "Inject" (writes identity); if `hasIdentity`, also destructive "Clear
@@ -940,18 +1004,23 @@ v4.0→v4.5 tuning history is not retold here — per-log field-test analysis li
   band's own advert to transition INJECT→STANDBY with the expected identity-present bit (set for
   inject/update, clear for wipe); no durable confirmation within 10 s = retryable failure (covers
   the nRF52's intentionally deferred flash transaction).
-- Wire format for identity: `"<First> <Last>|<Age>|<Gender>|<YYYY-MM-DD>|<SSN>"`. The 4th field
-  (birthday) and 5th (social-security number) are both **optional on the read side** — Inject
-  mode always writes the birthday but only appends the SSN field when the operator entered one
-  (blank → the field is omitted, not written empty); the Find-side parser falls back to the 4-
-  and 3-field shapes. Find mode shows the SSN on the expanded band card and in the people
-  report; it is sanitized like the names (`|` stripped) and counts against the same 96-byte
-  `IDENTITY_MAX`. The birthday is written by `IdentityDraft.payload()` (`InjectView.swift`) as
+- Wire format for identity (extended to 8 fields in v1.14):
+  `"<First> <Last>|<Age>|<Gender>|<YYYY-MM-DD>|<SSN>|<Blood>|<Predispositions>|<Contact>"`.
+  The 4th field (birthday) and fields 5–8 (SSN, blood type "A+"…"O-" ASCII, predispositions,
+  emergency contact) are all **optional on the read side** — Inject mode always writes the
+  birthday; of the optional tail it writes an EMPTY placeholder for a blank field that has a
+  filled one after it (position is meaning) and drops trailing blanks entirely, so an SSN-only
+  identity encodes byte-identically to pre-v1.14; the Find-side parser treats missing and empty
+  fields both as "not recorded" and falls back to the shorter legacy shapes. Find mode shows
+  SSN/blood/predispositions/contact on the expanded band card and in the people report; free
+  text is sanitized like the names (`|` stripped) and everything counts against the same
+  192-byte `IDENTITY_MAX`. The birthday is written by `IdentityDraft.payload()`
+  (`InjectView.swift`) as
   literal Gregorian Y/M/D in the writer's **local calendar/timezone** via `String(format:)` —
   deliberately no `DateFormatter`, so a non-Gregorian locale or timezone edge can't shift the
   date; the Find side parses with UTC + en_US_POSIX and formats for the reader's locale.
-  `payload()` is the single source of draft validity: strips `|` from names, enforces the
-  96-byte `IDENTITY_MAX` UTF-8-aware (form shows a too-long warning).
+  `payload()` is the single source of draft validity: strips `|` from free-text fields, enforces
+  the 192-byte `IDENTITY_MAX` UTF-8-aware (form shows a too-long warning).
 
 ## Known gotcha: iOS GATT cache
 

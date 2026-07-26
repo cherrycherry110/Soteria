@@ -8,8 +8,8 @@
 //  between the rescue surface and this setup surface in place.
 //
 //  Same look as the Find list. Tapping a band expands it into a form
-//  (First Name / Last Name / Birthday / Gender / Social No.) plus state-aware
-//  buttons:
+//  (First Name / Last Name / Birthday / Gender / Social No. / Blood Type /
+//  Predispositions / Emergency Contact) plus state-aware buttons:
 //
 //    STANDBY: form hidden behind a "Start Injection" wake action — STANDBY's
 //             slow adv interval would make a direct write painfully slow.
@@ -35,6 +35,9 @@ struct IdentityDraft: Equatable {
     var birthday:  Date   = Calendar.current.date(byAdding: .year, value: -30, to: Date()) ?? Date()
     var gender:    Gender = .masculine
     var socialSecurityNumber: String = ""   // optional 5th wire field
+    var bloodType: BloodType = .unknown     // optional 6th wire field
+    var predispositions: String = ""        // optional 7th wire field (Vorerkrankungen)
+    var emergencyContact: String = ""       // optional 8th wire field (name + number)
 
     enum Gender: String, CaseIterable, Identifiable {
         case masculine
@@ -51,9 +54,25 @@ struct IdentityDraft: Equatable {
         }
     }
 
+    /// ABO/Rh on the wire exactly as printed on a donor card ("A+" … "O-",
+    /// ASCII hyphen). `.unknown` encodes as an empty field, which the Find
+    /// side reads as "not recorded" — same convention as a blank SSN.
+    enum BloodType: String, CaseIterable, Identifiable {
+        case unknown = ""
+        case aPos = "A+", aNeg = "A-"
+        case bPos = "B+", bNeg = "B-"
+        case abPos = "AB+", abNeg = "AB-"
+        case oPos = "O+", oNeg = "O-"
+
+        var id: String { rawValue }
+        var displayLabel: String { self == .unknown ? "Unknown" : rawValue }
+    }
+
     /// Firmware-side IDENTITY_MAX: writes longer than this are truncated by
     /// the band (possibly mid-field), so we refuse to send them at all.
-    static let maxPayloadBytes = 96
+    /// 192 since v1.14 (was 96) — the ceiling is the mesh's "BNDI" fragment
+    /// header, whose 4-bit fragment-count field caps identity at 15 × 13 B.
+    static let maxPayloadBytes = 192
 
     /// `|` is the wire delimiter — it must never appear inside a field, or
     /// every later field shifts and the Find-side parser fails on the age,
@@ -64,10 +83,13 @@ struct IdentityDraft: Equatable {
     }
 
     /// Pipe-delimited wire format:
-    /// `"<First> <Last>|<Age>|<Gender>|<YYYY-MM-DD>|<SSN>"`.
-    /// The birthday is the 4th field and the social-security number an optional
-    /// 5th (omitted entirely when blank); the Find side reads each when present
-    /// and falls back to the shorter shapes for identities from older builds.
+    /// `"<First> <Last>|<Age>|<Gender>|<YYYY-MM-DD>|<SSN>|<Blood>|<Predispositions>|<Contact>"`.
+    /// The birthday is the 4th field; fields 5–8 (SSN, blood type,
+    /// predispositions, emergency contact) are optional. A blank field with a
+    /// filled one AFTER it is written as an empty placeholder so every value
+    /// keeps its wire position; trailing blanks are dropped entirely. The Find
+    /// side reads each field when present and non-empty, and falls back to the
+    /// shorter shapes for identities from older builds.
     ///
     /// The wire date must be locale/timezone-independent: always Gregorian
     /// (a phone set to e.g. the Buddhist calendar must not bake year 2569
@@ -98,18 +120,24 @@ struct IdentityDraft: Equatable {
         let isoBirthday = String(format: "%04d-%02d-%02d",
                                  comps.year ?? 0, comps.month ?? 0, comps.day ?? 0)
         var str = "\(fullName)|\(max(0, age))|\(gender.rawValue)|\(isoBirthday)"
-        // SSN is optional: only occupy the 5th wire field (and its byte budget)
-        // when the operator actually entered one. Sanitized like the names so a
+        // Optional tail (fields 5–8). Each only costs wire bytes when the
+        // operator filled something at or after its position: blanks before a
+        // filled field become empty placeholders (position is meaning),
+        // trailing blanks vanish. Free text is sanitized like the names so a
         // stray `|` can't shift the wire layout.
-        let trimmedSSN = Self.sanitized(socialSecurityNumber)
-        if !trimmedSSN.isEmpty { str += "|\(trimmedSSN)" }
+        var tail = [Self.sanitized(socialSecurityNumber),
+                    bloodType.rawValue,
+                    Self.sanitized(predispositions),
+                    Self.sanitized(emergencyContact)]
+        while let last = tail.last, last.isEmpty { tail.removeLast() }
+        if !tail.isEmpty { str += "|" + tail.joined(separator: "|") }
         guard let data = str.data(using: .utf8),
               data.count <= Self.maxPayloadBytes else { return nil }
         return data
     }
 
     // payload() is the single source of truth for validity: non-empty names
-    // AND the encoded result fits the band's 96-byte identity slot (names
+    // AND the encoded result fits the band's 192-byte identity slot (names
     // with diacritics/emoji inflate in UTF-8).
     var isValid: Bool { payload() != nil }
 }
@@ -167,20 +195,28 @@ struct InjectModeView: View {
     var body: some View {
         NavigationStack {
             content
+                // The mode backdrop lives BEHIND this surface at the root of
+                // ContentView.body (v1.13.2) — the navigation container must
+                // stay transparent so it shows through (matches Find mode).
+                .containerBackground(Color.clear, for: .navigation)
                 // No navigation title (v6.0.5): the top-left AppModeSwitcher
                 // bubble already names the mode (matches Find mode).
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     // Top-left mode switch, same bubble as Find mode (see
                     // AppModeSwitcher for the iOS 26 title-menu gotcha).
+                    // The toolbar row is stagger index 0 of the depth-push
+                    // entrance (every bubble rises together).
                     ToolbarItem(placement: .topBarLeading) {
                         AppModeSwitcher(mode: $mode)
+                            .depthEntrance(0, mode: .inject)
                     }
                     ToolbarItemGroup(placement: .topBarTrailing) {
                         // Same sort bubble as the Find page (v1.4), minus the
                         // Pulse option — see sortedBands.
                         BandSortMenu(sortOption: $sortOption,
                                      options: [.id, .signal])
+                            .depthEntrance(0, mode: .inject)
                         // Morphs open from the toolbar bubble (same treatment as
                         // the Find page's share/SOS controls) instead of a modal
                         // alert.
@@ -200,6 +236,7 @@ struct InjectModeView: View {
                         .menuOrder(.fixed)
                         .tint(.primary)
                         .accessibilityLabel("Refresh list")
+                        .depthEntrance(0, mode: .inject)
                     }
                 }
                 .alert(
@@ -255,48 +292,70 @@ struct InjectModeView: View {
     }
 
     private var bandsList: some View {
-        ZStack {
-            SoteriaBackdrop(mode: .inject)
+        let open = openBands
+        let sos = sosBands
+        let injected = injectedBands
+        // Depth-push stagger indices: a running top-to-bottom count over
+        // what is actually on screen (headers + rows), continuing from the
+        // toolbar row's index 0.
+        let openHeaderIdx = 1
+        let openRowBase = openHeaderIdx + (open.isEmpty ? 0 : 1)
+        let sosHeaderIdx = openRowBase + (showOpen ? open.count : 0)
+        let sosRowBase = sosHeaderIdx + (sos.isEmpty ? 0 : 1)
+        let injectedHeaderIdx = sosRowBase + (showSOS ? sos.count : 0)
+        let injectedRowBase = injectedHeaderIdx + (injected.isEmpty ? 0 : 1)
+        // The mode backdrop lives at the root of ContentView.body
+        // (modeBackdropBase, v1.13.2), behind this surface.
+        return ZStack {
             ScrollView {
                 LazyVStack(spacing: 12) {
                     // Open leads (v1.4, user request): injecting is the job of
                     // this page, so the bands still to be configured sit on
                     // top and are the only section expanded by default.
-                    if !openBands.isEmpty {
+                    if !open.isEmpty {
                         SoteriaSectionHeader(title: "Open", icon: "tray.fill",
-                                             count: openBands.count,
+                                             count: open.count,
                                              color: SoteriaDesign.normal,
                                              isExpanded: $showOpen)
+                            .depthEntrance(openHeaderIdx, mode: .inject)
                         if showOpen {
-                            ForEach(openBands) { band in
+                            ForEach(Array(open.enumerated()),
+                                    id: \.element.id) { offset, band in
                                 bandRow(for: band).soteriaBandBubble()
+                                    .depthEntrance(openRowBase + offset, mode: .inject)
                             }
                         }
                     }
 
-                    if !sosBands.isEmpty {
+                    if !sos.isEmpty {
                         // Text-only header by request — no "sos" symbol.
-                        SoteriaSectionHeader(title: "SOS", count: sosBands.count,
+                        SoteriaSectionHeader(title: "SOS", count: sos.count,
                                              color: SoteriaDesign.emergency,
                                              isExpanded: $showSOS)
+                            .depthEntrance(sosHeaderIdx, mode: .inject)
                         if showSOS {
-                            ForEach(sosBands) { band in
+                            ForEach(Array(sos.enumerated()),
+                                    id: \.element.id) { offset, band in
                                 bandRow(for: band).soteriaBandBubble()
+                                    .depthEntrance(sosRowBase + offset, mode: .inject)
                             }
                         }
                     }
 
-                    if !injectedBands.isEmpty {
+                    if !injected.isEmpty {
                         // Blue = completed state per the palette.
                         SoteriaSectionHeader(title: "Injected",
                                              icon: "checkmark.circle.fill",
-                                             count: injectedBands.count,
+                                             count: injected.count,
                                              color: SoteriaDesign.normal,
                                              isExpanded: $showInjected)
+                            .depthEntrance(injectedHeaderIdx, mode: .inject)
 
                         if showInjected {
-                            ForEach(injectedBands) { band in
+                            ForEach(Array(injected.enumerated()),
+                                    id: \.element.id) { offset, band in
                                 bandRow(for: band).soteriaBandBubble()
+                                    .depthEntrance(injectedRowBase + offset, mode: .inject)
                             }
                         }
                     }
@@ -358,7 +417,6 @@ struct InjectModeView: View {
 
     private var statusView: some View {
         ZStack {
-            SoteriaBackdrop(mode: .inject)
             ContentUnavailableView(
                 stateLabel,
                 systemImage: "antenna.radiowaves.left.and.right.slash",
@@ -369,7 +427,6 @@ struct InjectModeView: View {
 
     private var emptyView: some View {
         ZStack {
-            SoteriaBackdrop(mode: .inject)
             ContentUnavailableView(
                 "Searching for bands…",
                 systemImage: "dot.radiowaves.left.and.right",
@@ -576,13 +633,36 @@ private struct InjectBandRow: View, Equatable {
                             .autocorrectionDisabled()
                             .textInputAutocapitalization(.never)
                     }
+                    labeledField("Blood Type") {
+                        Picker("", selection: $draft.bloodType) {
+                            ForEach(IdentityDraft.BloodType.allCases) { b in
+                                Text(b.displayLabel).tag(b)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .labelsHidden()
+                    }
+                    labeledField("Predispositions") {
+                        // Vorerkrankungen — free text, comma-separated. Grows
+                        // to a few lines; the 192-byte cap is the real limit.
+                        TextField("e.g. diabetes, pacemaker",
+                                  text: $draft.predispositions, axis: .vertical)
+                            .lineLimit(1...3)
+                            .autocorrectionDisabled()
+                    }
+                    labeledField("Emergency Contact") {
+                        TextField("e.g. Anna Huber +49 170 1234567",
+                                  text: $draft.emergencyContact, axis: .vertical)
+                            .lineLimit(1...2)
+                            .autocorrectionDisabled()
+                    }
                 }
             }
 
             actionButtons
 
             // Names are filled in but the UTF-8 payload exceeds the band's
-            // 96-byte identity slot — say so instead of leaving the Inject
+            // 192-byte identity slot — say so instead of leaving the Inject
             // button mysteriously disabled.
             if showFormFields, draftTooLong {
                 Text("This data is too long to fit on the band — shorten a field to inject.")
@@ -725,7 +805,7 @@ private struct InjectBandRow: View, Equatable {
     // MARK: button labels / state
 
     // Both names present, yet the draft won't encode — the only remaining
-    // cause is the 96-byte payload cap.
+    // cause is the 192-byte payload cap.
     private var draftTooLong: Bool {
         !draft.firstName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && !draft.lastName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty

@@ -17,6 +17,12 @@ struct PersonIdentity: Equatable, Codable {
                             // identities written by pre-birthday Soteria Inject builds
     let ssn: String?        // optional 5th wire field (social-security number),
                             // nil when the band was injected without one
+    // Fields 6–8 (v1.14). All optional on the wire — nil when the field is
+    // absent OR empty (a blank placeholder holding a later field's position).
+    // Optionals decode as nil from pre-v1.14 session snapshots (bands.json).
+    let bloodType: String?         // "A+" … "O-" as printed on a donor card
+    let predispositions: String?   // pre-existing conditions (Vorerkrankungen)
+    let emergencyContact: String?  // free text: contact name + phone number
 }
 
 struct DiscoveredBand: Identifiable, Codable {
@@ -1147,20 +1153,25 @@ extension BLEScanner: CBPeripheralDelegate {
             return fmt.date(from: String(parts[3]))
         }()
 
-        // Optional 5th field. Inject omits it entirely when blank, so an empty
-        // substring (or no field at all) both read as "no SSN".
-        let ssn: String? = {
-            guard parts.count >= 5 else { return nil }
-            let raw = String(parts[4]).trimmingCharacters(in: .whitespaces)
+        // Optional fields 5–8 (SSN, blood type, predispositions, emergency
+        // contact). Inject drops trailing blanks entirely and writes an empty
+        // placeholder for a blank field that has a filled one after it — so
+        // "no field at all" and "empty field" both read as "not recorded".
+        func optionalField(_ index: Int) -> String? {
+            guard parts.count > index else { return nil }
+            let raw = String(parts[index]).trimmingCharacters(in: .whitespaces)
             return raw.isEmpty ? nil : raw
-        }()
+        }
 
         return PersonIdentity(
             name: String(parts[0]),
             age: age,
             gender: String(parts[2]),
             birthday: birthday,
-            ssn: ssn
+            ssn: optionalField(4),
+            bloodType: optionalField(5),
+            predispositions: optionalField(6),
+            emergencyContact: optionalField(7)
         )
     }
 }

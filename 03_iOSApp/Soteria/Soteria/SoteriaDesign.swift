@@ -53,6 +53,61 @@ extension View {
     }
 }
 
+// MARK: - Window-anchored pattern geometry (v1.13.1)
+
+/// The full window size (bounds INCLUDING safe areas), injected by
+/// ContentView's root GeometryReader. The backdrops and SOS ring overlays
+/// anchor their pattern geometry to this instead of their own frame: while
+/// a surface is inside a depth-push mode transition, the `.ignoresSafeArea()`
+/// expansion inside the transitioning subtree fails at the bottom edge
+/// (observed on device: the frame stays 34 pt short until the outgoing
+/// surface unmounts), which used to shift every bottom-anchored ring/glow
+/// up by that amount and snap it down when the transition ended. `.zero`
+/// (not injected — previews) falls back to frame-derived geometry.
+private struct SoteriaWindowSizeKey: EnvironmentKey {
+    static let defaultValue: CGSize = .zero
+}
+
+extension EnvironmentValues {
+    var soteriaWindowSize: CGSize {
+        get { self[SoteriaWindowSizeKey.self] }
+        set { self[SoteriaWindowSizeKey.self] = newValue }
+    }
+}
+
+/// Lays the pattern out at the FULL window frame, wherever this view's own
+/// frame happens to sit: the pattern is sized to `soteriaWindowSize` and
+/// shifted so its top-left lands on the window's origin (SwiftUI's `.global`
+/// space is window coordinates). When layout is healthy this is pixel-
+/// identical to the old `.ignoresSafeArea()` expansion; when a transition
+/// leaves the frame short (see `SoteriaWindowSizeKey`), the pattern keeps
+/// its true position — overlay content is not clipped, so it still covers
+/// the whole screen — instead of riding the broken frame.
+private struct WindowAnchoredPattern<Pattern: View>: View {
+    @ViewBuilder var pattern: Pattern
+    @Environment(\.soteriaWindowSize) private var window
+
+    var body: some View {
+        GeometryReader { geo in
+            let global = geo.frame(in: .global)
+            let anchored = window != .zero
+            Color.clear
+                .overlay(alignment: .topLeading) {
+                    pattern
+                        .frame(width: anchored ? window.width : geo.size.width,
+                               height: anchored ? window.height : geo.size.height)
+                        .offset(x: anchored ? -global.minX : 0,
+                                y: anchored ? -global.minY : 0)
+                }
+        }
+        // Still claim the expanded frame so the base fill reaches the edges
+        // whenever layout is healthy; the anchoring above only matters in
+        // the transition window where this expansion under-delivers.
+        .ignoresSafeArea()
+        .allowsHitTesting(false)
+    }
+}
+
 /// Page backdrop. Since v6.2 the Find and Inject surfaces use the
 /// design-handoff mode backdrops (flat `systemGroupedBackground` base plus
 /// static accent layers) so the operator instantly sees which mode is active:
@@ -79,15 +134,16 @@ struct SoteriaBackdrop: View {
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        Group {
+        // Window-anchored (v1.13.1): the ring/glow geometry derives from the
+        // window frame, not this view's own — see WindowAnchoredPattern for
+        // the depth-push safe-area failure this absorbs.
+        WindowAnchoredPattern {
             switch mode {
             case .find:   findBackdrop
             case .inject: injectBackdrop
             case nil:     legacyGradient
             }
         }
-        .ignoresSafeArea()
-        .allowsHitTesting(false)
     }
 
     private func alpha(_ light: Double) -> Double {
@@ -199,10 +255,11 @@ private struct SoteriaDotGrid: View {
 /// The 15 s radiate window ends exactly after the second wave's flashes
 /// have all faded, so the abrupt unmount is invisible.
 ///
-/// Mounted directly above `SoteriaBackdrop(mode: .find)` (same ring origin
-/// and radii — change them in lock-step) and below all content. Renders
-/// nothing while `startedAt` is nil. Reduce Motion: the cascade becomes a
-/// static gentle brighten of all bands (red @ 0.12).
+/// Mounted directly above `SoteriaBackdrop(mode: .find)` in ContentView's
+/// `modeBackdropBase` (same ring origin and radii — change them in
+/// lock-step) and below all content. Renders nothing while `startedAt` is
+/// nil. Reduce Motion: the cascade becomes a static gentle brighten of all
+/// bands (red @ 0.12).
 struct SOSRingCascade: View {
     /// Wall-clock moment the radiate phase began; nil = inactive.
     var startedAt: Date?
@@ -256,6 +313,15 @@ struct SOSRingCascade: View {
     }
 
     private func ringOverlay(opacities: [Double], baseAlpha: Double) -> some View {
+        // Window-anchored like the backdrop it brightens (v1.13.1) — the two
+        // must share one geometry source or the flash bands drift off the
+        // rings whenever the frame resolves short (mode-flip transitions).
+        WindowAnchoredPattern {
+            ringCanvas(opacities: opacities, baseAlpha: baseAlpha)
+        }
+    }
+
+    private func ringCanvas(opacities: [Double], baseAlpha: Double) -> some View {
         Canvas { context, size in
             let center = CGPoint(x: size.width * 0.5, y: size.height * 1.02)
             for (i, band) in Self.bands.enumerated() {
@@ -277,8 +343,6 @@ struct SOSRingCascade: View {
                              style: FillStyle(eoFill: true))
             }
         }
-        .ignoresSafeArea()
-        .allowsHitTesting(false)
     }
 }
 
@@ -317,7 +381,8 @@ final class SOSHoldState: ObservableObject {
 /// drift (user report: the ladder's own 0.4 s-offset timeline read as
 /// desynchronized haptics).
 ///
-/// Mounted in `findBackground` between the backdrop and the cascade — the
+/// Mounted in ContentView's `modeBackdropBase` (the root backdrop layer,
+/// v1.13.2) between the backdrop and the cascade — the
 /// two overlays share the backdrop's ring geometry (change radii in
 /// lock-step). Discrete opacity steps, no motion, so the animation is
 /// Reduce Motion-acceptable as-is (per the handoff); the cancel fade stays.
@@ -336,22 +401,24 @@ struct SOSCountdownLadder: View {
 
     var body: some View {
         let rungs = hold.rungs
-        ZStack {
-            ForEach(Self.bands.indices, id: \.self) { i in
-                SOSRingBandShape(inner: Self.bands[i].inner,
-                                 outer: Self.bands[i].outer)
-                    .fill(SoteriaDesign.emergency.opacity(alpha(0.22)),
-                          style: FillStyle(eoFill: true))
-                    .opacity(i < rungs ? 1 : 0)
+        // Window-anchored like the backdrop it brightens (v1.13.1) — same
+        // lock-step geometry rule as SOSRingCascade.
+        WindowAnchoredPattern {
+            ZStack {
+                ForEach(Self.bands.indices, id: \.self) { i in
+                    SOSRingBandShape(inner: Self.bands[i].inner,
+                                     outer: Self.bands[i].outer)
+                        .fill(SoteriaDesign.emergency.opacity(alpha(0.22)),
+                              style: FillStyle(eoFill: true))
+                        .opacity(i < rungs ? 1 : 0)
+                }
             }
+            // 0.12 s switch-on when a band locks in, 0.25 s collective fade
+            // when the hold ends (rungs → 0) — both from the handoff.
+            .animation(rungs > 0 ? .easeOut(duration: 0.12)
+                                 : .easeOut(duration: 0.25),
+                       value: rungs)
         }
-        // 0.12 s switch-on when a band locks in, 0.25 s collective fade
-        // when the hold ends (rungs → 0) — both from the handoff.
-        .animation(rungs > 0 ? .easeOut(duration: 0.12)
-                             : .easeOut(duration: 0.25),
-                   value: rungs)
-        .ignoresSafeArea()
-        .allowsHitTesting(false)
     }
 
     private func alpha(_ light: Double) -> Double {
