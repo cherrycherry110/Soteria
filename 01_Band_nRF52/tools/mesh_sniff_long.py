@@ -1,8 +1,9 @@
 import asyncio, time
-from bleak import BleakScanner
 
 # 60 s capture. Live-print every BNDN/BNDI/relay packet with a timestamp;
 # summarize per-originator packet-type counts at the end.
+# classify() is importable without bleak — TestVectors/test_contract_vectors.py
+# runs it against the shared golden packet vectors.
 t0 = time.time()
 counts = {}   # (who, kind) -> count
 seen_payloads = set()
@@ -36,6 +37,7 @@ def cb(device, adv):
         print(f"[{time.time()-t0:5.1f}s] {kind} from {orig} hops={hops} {detail}", flush=True)
 
 async def main():
+    from bleak import BleakScanner
     scanner = BleakScanner(cb)
     await scanner.start()
     await asyncio.sleep(60)
@@ -44,4 +46,5 @@ async def main():
     for (orig, kind, hops), cnt in sorted(counts.items()):
         print(f"  {orig}  {kind:11s} hops={hops}  x{cnt}")
 
-asyncio.run(main())
+if __name__ == "__main__":
+    asyncio.run(main())

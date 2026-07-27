@@ -1,0 +1,80 @@
+//
+//  BandModels.swift
+//  Soteria
+//
+//  Split out of BLEScanner.swift on 2026-07-27 — pure relocation,
+//  no behaviour change.
+//
+
+import Foundation
+import CoreBluetooth
+
+struct PersonIdentity: Equatable, Codable {
+    let name: String
+    let age: Int            // snapshot taken at injection time; if `birthday`
+                            // is present the UI recomputes a fresher age from it
+    let gender: String
+    let birthday: Date?     // optional 4th wire field (YYYY-MM-DD), nil for
+                            // identities written by pre-birthday Soteria Inject builds
+    let ssn: String?        // optional 5th wire field (social-security number),
+                            // nil when the band was injected without one
+    // Fields 6–8 (v1.14). All optional on the wire — nil when the field is
+    // absent OR empty (a blank placeholder holding a later field's position).
+    // Optionals decode as nil from pre-v1.14 session snapshots (bands.json).
+    let bloodType: String?         // "A+" … "O-" as printed on a donor card
+    let predispositions: String?   // pre-existing conditions (Vorerkrankungen)
+    let emergencyContact: String?  // free text: contact name + phone number
+}
+
+struct DiscoveredBand: Identifiable, Codable {
+    // `id` is the MESH ORIGINATOR ID — the 3-byte band id carried INSIDE the
+    // advert payload (== the "SOTE-AABBCC" name suffix), NOT the CoreBluetooth
+    // peripheral UUID. This is what lets a band reached only through a relay
+    // appear as its own row: the relay broadcasts the victim's id in the
+    // payload while transmitting under its own BLE address.
+    let id: String
+    var name: String            // "SOTE-" + id
+    var rssi: Int               // smoothed over the last few seconds; for a relayed
+                                // band this is the signal to the NEAREST relay, not
+                                // to the band itself.
+    var hops: Int               // 0 = heard directly, N = reached via N relay(s)
+    var advState: Int           // raw adv state byte: 0 STANDBY / 1 ACTIVE / 2 INJECT.
+                                // Both ACTIVE and INJECT are fast-adv states and use
+                                // the short "lost" threshold.
+    var isEmergency: Bool
+    var bpm: Int                // 1..254 = reading, 0 = waiting / stale, 255 = sensor malfunction
+    var bpmUpdatedAt: Date?     // when bpm was last refreshed with a real (1..254) reading
+    var lastBeatTime: Date?     // wall-clock estimate of the band's last beat; lets us
+                                // count up indefinitely even after the band's 254 s byte saturates
+    var lastReceivedBpm: Int    // RAW BPM byte from the most recent adv packet
+                                // (0 / 1..254 / 255), frozen in place when the
+                                // band goes unreachable.
+    var hasIdentity: Bool       // mirrored from the adv id-present byte
+    var identity: PersonIdentity?  // fetched once per SOS session; cleared on STBY
+    var canConnect: Bool        // we hold a direct CBPeripheral for this band (heard
+                                // at hop 0), so GATT ops (SOS/ping/identity) are
+                                // possible. A relay-only band can't be connected to
+                                // — those actions are hidden until it's reached directly.
+    var isReachable: Bool       // still inside the unreachable threshold
+    var isLost: Bool            // reachable but no packets recently — UI blinks "..."
+    var lastSeen: Date
+    var battery: Int?           // 0..100 most recent reading, nil if unknown
+    let firstSeen: Date         // first packet this session — for the export report
+}
+
+let bandBpmMalfunction = 255
+
+/// One directed radio link in the mesh map (firmware M7 "BNDN" reports plus
+/// the phone's own direct receptions). `rssi` is in dBm (negative). The map
+/// treats links as springs — RSSI is NOT a distance, so the resulting layout
+/// is topological (who is near whom), never to scale.
+struct MeshEdge: Identifiable, Equatable {
+    let from: String    // reporter band id, or BLEScanner.phoneNodeID
+    let to: String
+    let rssi: Int
+    let lastSeen: Date  // last fresh sample behind this link. Edges are never
+                        // dropped (a lost person must stay on the map) — the
+                        // map greys a link once this is older than
+                        // BLEScanner.meshEdgeStaleAfter.
+    var id: String { "\(from)>\(to)" }
+}

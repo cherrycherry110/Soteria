@@ -1,7 +1,8 @@
 import asyncio
-from bleak import BleakScanner
 
 # Collect unique mfr payloads per advertiser for ~18 s, then decode.
+# decode() is importable without bleak — TestVectors/test_contract_vectors.py
+# runs it against the shared golden packet vectors.
 seen = {}   # (name_or_addr, payload_hex) -> count
 
 def cb(device, adv):
@@ -33,13 +34,14 @@ def decode(m):
     return f"?{magic} {m.hex()}"
 
 async def main():
+    from bleak import BleakScanner
     scanner = BleakScanner(cb)
     await scanner.start()
     await asyncio.sleep(18)
     await scanner.stop()
     for (who, hexpl), cnt in sorted(seen.items()):
-        m = bytes.fromhex(hexpl)[2:]  # strip company id? no: manufacturer_data already strips it
-        m = bytes.fromhex(hexpl)
+        m = bytes.fromhex(hexpl)  # bleak already stripped the 2-byte company id
         print(f"{who:14s} x{cnt:3d}  {decode(m)}")
 
-asyncio.run(main())
+if __name__ == "__main__":
+    asyncio.run(main())

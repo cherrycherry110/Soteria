@@ -20,3 +20,9 @@ the iOS apps receive the company ID in-payload and use the on-air table offsets 
 Run with cwd outside the Proton tree (see CLAUDE.md / memory: Proton dir enumeration EPERMs),
 e.g. `cd /tmp && <venv>/bin/python "<this folder>/mesh_sniff_long.py"`. macOS will prompt for
 Bluetooth permission on first run of the host terminal.
+
+Both scripts' pure parse functions (`mesh_sniff.decode`, `mesh_sniff_long.classify`) are
+importable without bleak (the scan only starts under `__main__`), and are regression-tested
+against the shared golden packets in `TestVectors/` at the repo root:
+`python3 TestVectors/test_contract_vectors.py`. Run that after touching any payload offsets
+here.

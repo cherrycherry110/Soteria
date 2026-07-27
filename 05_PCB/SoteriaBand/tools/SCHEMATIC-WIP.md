@@ -17,7 +17,10 @@ python3 gen_schematic.py --check /tmp/s.net
 Edit flow: change `build()` (nets are explicit per pin), rerun. Verified pin tables for all
 ICs are in the git history of this file (pre-completion revision) and baked into the symbols.
 
-## DESIGN.md corrections found during capture — NOT yet applied to DESIGN.md
+## DESIGN.md corrections found during capture — FOLDED BACK into DESIGN.md 2026-07-27
+
+> Historical capture-time record. DESIGN.md now carries all seven and is again the single
+> source of truth; on any conflict below, DESIGN.md wins.
 
 1. BQ25570 VBAT_UV is fixed 1.95 V and isolates only the battery → added VBAT_OK-gated
    load switch Q2/Q3 (3.03 V off / 3.23 V on, soft-start R21/C21), new **VSYS** rail feeding
