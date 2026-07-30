@@ -59,7 +59,7 @@ Xcode uses filesystem-synchronized groups: a new `.swift` file here is picked up
 
 | File | Holds |
 |---|---|
-| `SurveyEngine.swift` | ARKit/pedometer pose, sample intake, solve scheduling, movement tiers, GPS stamping, status hints |
+| `SurveyEngine.swift` | ARKit/pedometer pose (AR poller runs only in AR mode), sample intake, solve scheduling, movement tiers, GPS stamping, status hints |
 | `BandLocator.swift` | pure solver — grid posterior, multi-floor levels, mirror ambiguity, mesh trilateration |
 | `SurveyMapView.swift` | the map: canvas, gestures, heading, auto-fit, Not Localized panel, status capsules |
 | `SatelliteTileStore.swift` | web-fetched satellite tiles |

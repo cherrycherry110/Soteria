@@ -39,8 +39,9 @@ Local belt-and-suspenders records of the original index/worktree distinction are
 2. **Prioritize queued SOS work.** A wake burst is moved ahead of queued pings, and queued automatic identity reads are discarded so they can re-arm from later ACTIVE advertisements.
 3. **Deduplicate automatic identity reads.** The same peripheral cannot accumulate repeated reads while an earlier read is in flight or queued.
 4. **Preserve callback safety.** Independent review identified forced in-flight preemption as unsafe because CoreBluetooth callbacks have no operation-generation token. That preemption was removed. The current operation retains its existing six-second bound; queued wake operations still take priority afterward.
+5. **Stop the no-op AR poller in pedometer mode.** The 10 Hz pose task now exists only while ARKit is the active pose source and is cancelled if AR fails over to pedometer localization. Pedometer, motion, heading/location, RSSI intake, solving, persistence, and survey continuity are unchanged.
 
-Build metadata is now `BETA 1.14.2`.
+Build metadata is now `BETA 1.14.3`.
 
 ## Deliberately unchanged
 

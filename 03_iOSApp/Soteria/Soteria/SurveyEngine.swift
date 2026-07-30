@@ -375,18 +375,18 @@ final class SurveyEngine: NSObject, ObservableObject {
 
         if ARWorldTrackingConfiguration.isSupported {
             startAR()
+            poseTask = Task { [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 100_000_000)   // 10 Hz
+                    guard let self, self.phase == .running else { continue }
+                    self.pollARPose()
+                }
+            }
         } else {
             startPedometer()
         }
         startLocation()
 
-        poseTask = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 100_000_000)   // 10 Hz
-                guard let self, self.phase == .running else { continue }
-                self.pollARPose()
-            }
-        }
         solveTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: UInt64(Self.solveInterval * 1_000_000_000))
@@ -783,6 +783,10 @@ final class SurveyEngine: NSObject, ObservableObject {
     // MARK: Pedometer fallback
 
     private func startPedometer() {
+        // There is no AR frame to poll in this mode. This also stops the
+        // existing 10 Hz poller when an AR-session failure triggers fallback.
+        poseTask?.cancel()
+        poseTask = nil
         mode = .pedometer
         // No camera in this mode — a stale covered-camera prompt would be
         // telling the operator to fix a sensor that is no longer in use.
