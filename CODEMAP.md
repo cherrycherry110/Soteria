@@ -88,8 +88,6 @@ dedup cache + relay queue → LittleFS identity/SOS persistence → GATT service
 MAX30102 driver + beat detection → BNDI fragments → BNDN neighbour table → advertising scheduler →
 `setup()` / `loop()` / serial keys.
 
-`01_Band/` is the **frozen** ESP32 port — never edit (`01_Band/FROZEN.md`).
-
 ---
 
 ## Cross-cutting: things whose name you cannot grep for

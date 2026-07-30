@@ -1,9 +1,9 @@
 // ============================================================================
 //  band_nrf52 — Milestone 6: self-propagating SOS mesh
 // ----------------------------------------------------------------------------
-//  Port of the ESP32-C3 band firmware (../01_Band/src/main.c, frozen) to the
-//  nRF52840 using the Adafruit Bluefruit BLE stack, with a bracelet-to-
-//  bracelet mesh that both SPREADS the SOS outward and RELAYS vitals back.
+//  nRF52840 firmware using the Adafruit Bluefruit BLE stack, with a
+//  bracelet-to-bracelet mesh that both SPREADS the SOS outward and RELAYS
+//  vitals back.
 //
 //  THE BIG PICTURE (what this firmware does end-to-end):
 //    1. STANDBY: ultra-low-power, high-TX beacon. The phone sees each band
@@ -26,8 +26,7 @@
 //        FIFO drained from loop(). Beat detection = SparkFun MAX3010x "PBA"
 //        (adaptive DC estimator + FIR low-pass + zero-crossing + amplitude
 //        gate) with our median-of-5 interval smoothing on top. ACTIVE-only
-//        (shut down otherwise), hot-pluggable, BPM byte 0xFF = malfunction
-//        (same contract as the ESP32 build).
+//        (shut down otherwise), hot-pluggable, BPM byte 0xFF = malfunction.
 //    M4  identity persistence (InternalFS/LittleFS) + per-state gating —
 //        the Soteria Inject fully works (inject / clear / Open vs Injected).
 //    M6b IDENTITY OVER MESH — in ACTIVE, a band with a stored identity also
@@ -173,7 +172,7 @@ static volatile bool req_inject  = false;   // -> INJECT (refused while ACTIVE)
 static bool g_hide_uuid = false;
 
 // ---- Manufacturer-data payload -----------------------------------------------
-// Bytes 0..11 identical to the ESP32 contract; 12..18 are the M6 mesh header.
+// Bytes 0..11 are the legacy layout; 12..18 are the M6 mesh header.
 #define MFR_OFFSET_STATE            6
 #define MFR_OFFSET_BPM              7
 #define MFR_OFFSET_BEAT_AGE         8
@@ -335,7 +334,6 @@ static void relayq_flush()
 // 192 since v1.14 of the app (was 96) — room for the medical fields (blood
 // type, predispositions, emergency contact). The ceiling is the BNDI fragment
 // header: a 4-bit fragment-count field × 13-byte chunks = 195 B absolute max.
-// The frozen ESP32 port stays at 96 and silently truncates longer writes.
 #define IDENTITY_MAX 192
 #define ID_FILE      "/identity"
 #define ID_TMP_FILE  "/identity.tmp"
@@ -711,8 +709,8 @@ static uint8_t nbr_build_pkt(uint8_t* out)
 }
 
 // ---- MAX30102 heart-rate sensor (M3) ------------------------------------------
-// Port of the ESP32 driver (../01_Band/src/main.c) to Arduino Wire. Runs
-// entirely from loop() (no task): a poll gate keeps the FIFO drain at ~50 Hz.
+// Register-level driver using Arduino Wire. Runs entirely from loop() (no
+// task): a poll gate keeps the FIFO drain at ~50 Hz.
 // The sensor only runs in ACTIVE; hr_update() shuts it down in STANDBY/INJECT.
 // Hot-pluggable: any I²C failure clears hr_present and the 1 s re-probe brings
 // a replugged sensor back with a full reconfigure (power-on defaults).
@@ -744,8 +742,7 @@ static uint8_t nbr_build_pkt(uint8_t* out)
 #define MFR_BEAT_AGE_NONE    0xFF
 
 // Pulse-detection tuning. Beat DETECTION is SparkFun's PBA (heartRate.h);
-// the interval plausibility window + median-of-5 smoothing on top are ours
-// (identical to the ESP32 build).
+// the interval plausibility window + median-of-5 smoothing on top are ours.
 #define HR_PRESENCE_THRESHOLD    10000   // IR below this -> no finger
 #define HR_PEAK_MIN_INTERVAL_MS  300     // > 200 BPM is physiologically implausible
 #define HR_PEAK_MAX_INTERVAL_MS  2000    // < 30 BPM -> likely a missed beat
@@ -1028,8 +1025,7 @@ static void id_read_authorize_cb(uint16_t conn_hdl, BLECharacteristic*,
 #define ADV_ITVL_FAST_MIN    160
 #define ADV_ITVL_FAST_MAX    240
 
-// TX power per state. +8 dBm is the nRF52840 HARDWARE MAXIMUM (unlike the
-// ESP32-C3, which can reach ~+20 dBm — the nRF can't be pushed past +8).
+// TX power per state. +8 dBm is the nRF52840 hardware maximum.
 // STANDBY was raised from -12 to +8 dBm so a band stays discoverable through
 // obstructions: a plain glass door was enough to kill the -12 dBm beacon (and
 // coated/Low-E glass can attenuate 20-40 dB). Tradeoffs / notes:
@@ -1141,7 +1137,7 @@ static void scan_cb(ble_gap_evt_adv_report_t* report)
             return;
         }
 
-        // Legacy 12-byte (ESP32) ACTIVE packet: it can wake us (handled above)
+        // Legacy 12-byte ACTIVE packet: it can wake us (handled above)
         // but carries no mesh header, so there is nothing to relay.
         if (len < MFR_LEN) {
             Bluefruit.Scanner.resume();
@@ -1462,8 +1458,8 @@ void setup()
     counterChr.begin();
     counterChr.write((uint8_t*)"#0", 2);
 
-    // Write-with-response ONLY — the shared contract (and the ESP32 reference)
-    // expose plain "write"; don't widen it here without updating all three sides.
+    // Write-with-response ONLY — the shared contract exposes plain "write";
+    // don't widen it here without updating all consumers.
     cmdChr.setProperties(CHR_PROPS_WRITE);
     cmdChr.setPermission(SECMODE_NO_ACCESS, SECMODE_OPEN);
     cmdChr.setMaxLen(1);

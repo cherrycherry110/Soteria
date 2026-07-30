@@ -14,7 +14,6 @@ Guidance for Claude Code (claude.ai/code) working in this repository.
 | `CODEMAP.md` | **Where things live** — file-by-file roles, concepts you can't grep for, lock-step change table |
 | `03_iOSApp/Soteria/IMPLEMENTATION-NOTES.md` | Mode-flip animation, SOS dome/ladder/cascade, Live Activity, session persistence + resume anchor, map gestures/heading, satellite tiles, design-handoff provenance |
 | `03_iOSApp/Soteria/SURVEY-NOTES.md` | Solver internals: fit constants, multi-floor clustering, movement-detector tiers, sampling constants, rejected approaches |
-| `01_Band/FROZEN.md` | The retired ESP32-C3 port (toolchain, wiring, build commands, power experiment) |
 | `05_PCB/SoteriaBand/DESIGN.md` | PCB rev A spec — authoritative for hardware |
 | `05_PCB/POWER-ROADMAP.md` | 2026-06 power/hardware design direction, superseded items marked |
 
@@ -30,13 +29,10 @@ document — they go stale; regenerate them.
 Bachelor-thesis project: a wearable bracelet that helps first responders locate people trapped in
 collapsed buildings.
 
-- **The Band** — `01_Band_nRF52/` is the **primary nRF52840 target and the ONLY maintained
-  firmware**. `01_Band/` is a **RETIRED ESP32-C3 test-fleet port, FROZEN 2026-07-24 — never edit,
-  build, or flash it again** (see `01_Band/FROZEN.md`). A band broadcasts a MAX30102 life signal
-  over BLE; an SOS wake-floods through the mesh; ACTIVE bands relay vitals, identity fragments,
-  and neighbour reports. Both targets spoke an identical BLE contract as of the freeze, so the iOS
-  app still works with an already-flashed ESP32 board, but **contract changes now go into
-  `01_Band_nRF52/` + the app only** and the frozen port simply falls behind.
+- **The Band** — `01_Band_nRF52/` is the sole firmware target. A band broadcasts a MAX30102 life
+  signal over BLE; an SOS wake-floods through the mesh; ACTIVE bands relay vitals, identity
+  fragments, and neighbour reports. Contract changes go into `01_Band_nRF52/` and the app in
+  lock-step.
 - **Soteria** (`03_iOSApp/Soteria/`): the ONE iOS app, two modes. **Find mode** = rescuer surface
   (band list, global SOS, find-me ping, localization map). **Inject mode** = setup surface (writes
   name/birthday/gender/SSN/blood type/predispositions/emergency contact over BLE, categorizes
@@ -55,7 +51,6 @@ One git monorepo (root `.git`), GitHub private repo **`cherrycherry110/Soteria`*
 absorbed 2026-07-13 — **git history is authoritative from 2026-07-13 onward**.
 
 ```
-01_Band/                    # RETIRED ESP32-C3 port; FROZEN — see FROZEN.md; src/main.c, [env:band]
 01_Band_nRF52/              # nRF52840 primary firmware (Arduino/Bluefruit); src/main.cpp;
                             #  [env:band_nrf52]; tools/ = Mac-side bleak mesh sniffers (see README)
 02_SearchDevice/            # empty
@@ -86,7 +81,7 @@ are auto-discovered into the app target, no `.xcodeproj` edit required.
 
 ## Band behaviour + BLE contract (shared: nRF52 firmware ⇄ both iOS scanners)
 
-Live for the nRF52 and the app; flashed ESP32 boards still obey it but never receive changes.
+Live for the nRF52 firmware and the app.
 
 ### State machine
 
@@ -98,7 +93,7 @@ Three states, broadcast in the manufacturer-data state byte:
 | ACTIVE   | 0x01 | 100–150 ms   | steady dim  | running   | **refused** (SOS lockout) |
 | INJECT   | 0x02 | 100–150 ms   | fast strobe | shutdown  | accepted |
 
-TX power is max in **every** state: +8 dBm on the nRF52, +9 dBm on the frozen ESP32 port.
+TX power is the nRF52840 maximum, +8 dBm, in **every** state.
 
 Transitions come from `CMD_*` writes, the SOS wake flood, and the persisted latch. Autonomous
 behaviour:
@@ -212,8 +207,7 @@ packets for the advertising contract plus a dependency-free harness —
 table above as code) and the Mac-side sniffers' `decode`/`classify`. **Run it after any change to
 packet layouts, the sniffers, or the vectors; wire-contract changes must update the vectors in the
 same change.** The Swift parsers and firmware builders are NOT yet executed against the vectors
-(inspection only) — no XCTest target, and no firmware suite (the frozen port carries only a
-PlatformIO-generated stub `test/README`).
+(inspection only) — there is no XCTest target and no firmware test suite yet.
 
 Everything else is verified **on real hardware**: flash, drive from the serial monitor (nRF52 keys
 `w`/`s`/`b`/`i`/`o`/`?`) or the phone, watch logs. Future firmware unit tests would live in a
@@ -240,8 +234,8 @@ usbmodem device attached — plug in one at a time, or pass `--upload-port`.
 **Board-specific gotchas (hard-won):**
 
 - **Onboard blue LED = nRF P0.15 = Arduino pin 24** in the Feather map; `LED_BUILTIN` (D3 = P1.15)
-  has **no** LED here. **Active-HIGH** (opposite the nice!nano reference, and opposite the frozen
-  ESP32 board). The red LED is a hardware charge indicator, not GPIO.
+  has **no** LED here. It is **active-HIGH** (opposite the nice!nano reference). The red LED is a
+  hardware charge indicator, not GPIO.
 - **MAX30102 I²C: SDA = P0.17 (pad "017"), SCL = P0.20 (pad "020")** via `-D HR_SDA_PIN=29
   -D HR_SCL_PIN=28` in `platformio.ini` (the Feather default SDA P0.12 isn't broken out here, plus
   a pull-down/bootloader quirk on some clones). Those flags take **Feather-map Arduino numbers,
@@ -256,8 +250,8 @@ usbmodem device attached — plug in one at a time, or pass `--upload-port`.
 **Milestone status:**
 
 - **M1/M2 done** — beacon; GATT + 3 chars + `CMD_*` + state machine + 10-min INJECT timeout.
-- **M3 done** — MAX30102 ported (Arduino `Wire`, ~50 Hz FIFO-drain gate in `loop()`, no task); same
-  contract as ESP32. Beat detection: **SparkFun MAX3010x PBA** (`heartRate.h` via `lib_deps`; our
+- **M3 done** — MAX30102 support (Arduino `Wire`, ~50 Hz FIFO-drain gate in `loop()`, no task).
+  Beat detection: **SparkFun MAX3010x PBA** (`heartRate.h` via `lib_deps`; our
   register driver stays, the MAX30105 class is unused) plus our interval window and median-of-5.
   Samples are fed as `ir >> 2` — the PBA DC estimator computes `(x << 15)` in 32-bit and overflows
   on raw 18-bit samples ≥ 2^16.

@@ -5,10 +5,9 @@ sections in CLAUDE.md win on any conflict** — rev A locked several deliberate 
 is written below (see "Superseded by rev A" at the end).
 
 Roadmap figures are **design targets, not measured results** — M5 duty tuning and hardware current
-measurements must establish the real standby/SOS budget. Several steps are still written in
-pre-freeze ESP32-C3 terms (`esp_pm`, 160 MHz / +9 dBm figures, the super mini's LED and LDO);
-translate them to the nRF52 (Adafruit-core tickless idle via `sd_app_evt_wait()`, the AYWHP dev
-board / rev A PCB) before acting on them.
+measurements must establish the real standby/SOS budget. Implement them for the nRF52 using the
+Adafruit core's tickless idle via `sd_app_evt_wait()` and validate on the AYWHP development board
+and rev A PCB.
 
 ## Power target
 
@@ -17,8 +16,8 @@ SOS/ACTIVE must last **≥96 h (4 days) on battery alone** — a victim under ru
 ~1 mA → 96 mAh, ~2 mA → 192 mAh, ~5 mA → 480 mAh. Continuous ACTIVE (~30 mA) lasts only hours —
 **duty-cycling is the whole game.** (An older power chart assumed 72 h; redo any sizing at 96 h.)
 
-The ACTIVE cost is not the HR sensor (~1–2 mA) but the **CPU awake at 160 MHz** (50 Hz FIFO
-polling) plus +9 dBm advertising at 100 ms.
+The ACTIVE cost is not just the HR sensor (~1–2 mA), but keeping the CPU awake for 50 Hz FIFO
+polling plus +8 dBm advertising at 100 ms.
 
 ## Plan to hit 96 h (priority order)
 
@@ -27,7 +26,7 @@ polling) plus +9 dBm advertising at 100 ms.
    actually connects over GATT. Engagement is rare, so it barely dents the average. The
    structural win.
 2. **CPU light-sleep in ACTIVE** — drive HR off the MAX30102 **INT pin** (FIFO-almost-full)
-   instead of 50 Hz polling, so light sleep (`esp_pm` on the old target) can kick in.
+   instead of 50 Hz polling, allowing the nRF52 to return to tickless idle between interrupts.
 3. **Burst HR** — ~5 s every 5 min; adds ~0.5 mA *iff* the CPU sleeps between bursts (otherwise
    you stay at ~22 mA). Mind the beat-age byte: 5-minute gaps must read as normal, not as the
    `0xFF` no-beat case. On GATT connect, switch to continuous HR.
@@ -35,12 +34,11 @@ polling) plus +9 dBm advertising at 100 ms.
 5. **LED on-demand, not steady.** (Rev A has no LEDs at all — the piezo replaces them.)
 6. **Adv interval / TX power per sub-state** — TX power directly buys range, a real tradeoff.
 
-## Board-level waste can dwarf all firmware work
+## Board-level waste can dwarf firmware savings
 
-The ESP32-C3 super mini's always-on power LED (~1–5 mA) and inefficient AMS1117 LDO can eat the
-entire 4-day budget. **Measure the bare board first**; desolder the power LED; bypass or replace
-the LDO. This lesson is why rev A runs the nRF52840 directly off the cell via its internal DC/DC
-with no big LDO.
+Measure the complete board's quiescent current before optimizing small firmware costs. Rev A runs
+the nRF52840 directly from the cell through its internal DC/DC and deliberately avoids always-on
+LEDs and a high-quiescent-current system LDO.
 
 ## Final product form
 

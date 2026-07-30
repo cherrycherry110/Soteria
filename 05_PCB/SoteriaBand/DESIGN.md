@@ -165,6 +165,6 @@ skin
 - **Module is not an LCSC part** — hand-reflow plan above, or JLCPCB global-parts sourcing.
 - **LIR3048 cycle life ~300** — fine for a device that mostly floats on solar top-up; note in
   thesis.
-- The band's "steady dim LED" in ACTIVE (ESP32-era table in CLAUDE.md) has no equivalent now —
+- The development firmware's "steady dim LED" in ACTIVE has no equivalent on rev A —
   ACTIVE is silent unless pinged. Confirm that's the desired UX (a periodic chirp in SOS would
   cost ~nothing and could help searchers; firmware-only change if wanted later).
