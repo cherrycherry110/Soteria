@@ -30,7 +30,7 @@ Local belt-and-suspenders records of the original index/worktree distinction are
 ### nRF52840 firmware
 
 1. **Release idle LED PWM hardware.** The firmware now owns a hardware-PWM instance only for a genuinely dim intermediate level. At duty endpoints 0 and 255 it disconnects, stops, and releases PWM, then drives the LED digitally. STANDBY, INJECT strobe off-phases, and find-me off-phases no longer leave PWM enabled. ACTIVE's existing dim indication is unchanged.
-2. **Contain MAX30102 fault power.** I²C configure/wake/FIFO failures now make a best-effort SHDN write. A failed shutdown gets only one deferred retry outside ACTIVE, avoiding an endless missing-sensor poll. Boot also probes once and shuts down a responding sensor so an MCU/watchdog reset into STANDBY cannot inherit a conversion left running by the prior process.
+2. **Contain MAX30102 fault power.** I²C configure/wake/FIFO failures now make a best-effort SHDN write. A failed shutdown gets only one deferred retry outside ACTIVE, avoiding an endless missing-sensor poll. Reset completion is explicitly verified before configuration continues. A boot-time sensor transaction was deliberately rejected because this framework's unbounded `Wire` wait could delay persistence and BLE startup; guaranteed reset containment needs a bounded bus driver or verified hardware power/reset control.
 3. **Remove recurring production USB diagnostics from the control loop.** MAX30102 loop-path logs are compile-time disabled by default with `HR_LOG=0`. This prevents a connected but non-draining USB CDC host from filling its FIFO and stalling loop-level sensing/relay scheduling. Bench logging remains available with `-D HR_LOG=1`.
 
 ### iOS app
@@ -55,6 +55,7 @@ To avoid weakening rescue behavior, this pass does **not** change:
 - ARKit, motion, GPS, survey sampling, solver, persistence, or crash-recovery behavior
 - GATT UUIDs, manufacturer payload, command bytes, or identity format
 - DC/DC configuration (hardware topology/startup ordering remains unverified)
+- boot-time MAX30102 probing or a claim of guaranteed SHDN on a hard-stuck I²C bus
 
 ## Automated verification
 

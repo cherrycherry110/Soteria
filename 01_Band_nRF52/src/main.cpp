@@ -878,11 +878,16 @@ static void hr_reset_detect()
 static bool hr_configure()
 {
     if (!hr_write_reg(MAX_REG_MODE, 0x40)) return false;         // soft reset
+    bool reset_complete = false;
     for (int i = 0; i < 20; i++) {
         uint8_t v = 0;
         delay(5);
-        if (hr_read_reg(MAX_REG_MODE, &v, 1) && (v & 0x40) == 0) break;
+        if (hr_read_reg(MAX_REG_MODE, &v, 1) && (v & 0x40) == 0) {
+            reset_complete = true;
+            break;
+        }
     }
+    if (!reset_complete) return false;
     if (!hr_write_reg(MAX_REG_FIFO_CONFIG, 0x1F)) return false;
     if (!hr_write_reg(MAX_REG_SPO2_CONFIG,
                       (0x02 << 5) | (0x01 << 2) | 0x03)) return false;  // 100 Hz, 18-bit
@@ -1512,16 +1517,6 @@ void setup()
 #endif
     Wire.begin();
     Wire.setClock(400000);
-
-    // A watchdog/MCU reset does not necessarily reset the separately powered
-    // MAX30102. Probe once and force SHDN before loading the persisted band
-    // state, so a reboot into STANDBY cannot inherit an optical conversion left
-    // running by the previous process. No repeated boot polling when absent.
-    if (hr_probe()) {
-        hr_shutdown_pending = !hr_enter_shutdown();
-        hr_next_action_ms = hr_shutdown_pending
-            ? millis() + HR_PROBE_RETRY_MS : 0;
-    }
 
     InternalFS.begin();
     sos_load();

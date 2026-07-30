@@ -254,8 +254,9 @@ usbmodem device attached — plug in one at a time, or pass `--upload-port`.
   Beat detection: **SparkFun MAX3010x PBA** (`heartRate.h` via `lib_deps`; our
   register driver stays, the MAX30105 class is unused) plus our interval window and median-of-5.
   Samples are fed as `ir >> 2` — the PBA DC estimator computes `(x << 15)` in 32-bit and overflows
-  on raw 18-bit samples ≥ 2^16. Sensor faults and MCU resets make a best-effort SHDN write so a
-  failed read cannot silently leave optical conversion running. Loop-path HR USB diagnostics are
+  on raw 18-bit samples ≥ 2^16. Sensor/configuration faults make a best-effort SHDN write so a
+  failed read is less likely to leave optical conversion running; this is containment, not a
+  guarantee on a hard-stuck bus. Loop-path HR USB diagnostics are
   production-off (`HR_LOG=0`) because an attached host that stops draining CDC can stall `loop()`;
   compile with `-D HR_LOG=1` only for an actively monitored bench session.
 - **M4 done** — identity via **`InternalFS` (LittleFS)**: `/identity` + verified `/identity.tmp`
