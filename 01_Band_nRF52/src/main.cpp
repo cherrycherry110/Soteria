@@ -83,6 +83,7 @@
 
 #include <Arduino.h>
 #include <Wire.h>
+#include <HardwarePWM.h>
 #include <heartRate.h>   // SparkFun MAX3010x PBA beat detector (see hr_process_sample)
 #include <bluefruit.h>
 #include <Adafruit_LittleFS.h>
@@ -121,11 +122,58 @@ using namespace Adafruit_LittleFS_Namespace;
 #define LED_BLINK_MS       10000 // find-me pulse duration
 
 static int last_led = -1;
-static void led_apply(uint8_t intensity)
-{
-    if (intensity == last_led) return;
-    last_led = intensity;
-    analogWrite(LED_PIN, intensity);  // active-HIGH on this board (HIGH = on)
+
+// Arduino's nRF52 analogWrite() deliberately keeps its PWM peripheral owned
+// and enabled after a write of 0. That is convenient for generic sketches but
+// wastes current here: STANDBY holds the status LED at 0 for almost the entire
+// life of the band. Own one PWM instance explicitly while a genuinely dim
+// level is needed, then disconnect/stop/release it at the steady 0/255
+// endpoints. Find-me and INJECT strobes are digital endpoints too, so they do
+// not keep a PWM clock running between flashes.
+static constexpr uint32_t LED_PWM_TOKEN = 0x44454C53u;  // "SLED"
+static HardwarePWM *led_pwm = nullptr;
+
+static void led_release_pwm() {
+  if (led_pwm == nullptr) return;
+  led_pwm->removePin(LED_PIN);
+  led_pwm->stop();
+  (void)led_pwm->releaseOwnership(LED_PWM_TOKEN);
+  led_pwm = nullptr;
+}
+
+static bool led_acquire_pwm() {
+  if (led_pwm != nullptr) return true;
+  for (int i = 0; i < HWPWM_MODULE_NUM; ++i) {
+    HardwarePWM *candidate = HwPWMx[i];
+    if (!candidate->takeOwnership(LED_PWM_TOKEN)) continue;
+    candidate->setResolution(8);
+    if (!candidate->addPin(LED_PIN)) {
+      (void)candidate->releaseOwnership(LED_PWM_TOKEN);
+      continue;
+    }
+    candidate->begin();
+    led_pwm = candidate;
+    return true;
+  }
+  return false;
+}
+
+static void led_apply(int intensity) {
+  intensity = constrain(intensity, 0, 255);
+  if (intensity == last_led) return;
+  if (intensity == 0 || intensity == 255) {
+    led_release_pwm();
+    pinMode(LED_PIN, OUTPUT);
+    digitalWrite(LED_PIN, intensity == 0 ? LOW : HIGH);
+  } else if (led_acquire_pwm()) {
+    led_pwm->writePin(LED_PIN, (uint16_t)intensity);
+  } else {
+    // No PWM block should be occupied in this firmware, but visibility is the
+    // safe fallback if a future peripheral claims all of them.
+    pinMode(LED_PIN, OUTPUT);
+    digitalWrite(LED_PIN, HIGH);
+  }
+  last_led = intensity;
 }
 
 // ---- Shared BLE contract (must match the app's BLEScanner + InjectScanner) ---
@@ -751,6 +799,10 @@ static uint8_t nbr_build_pkt(uint8_t* out)
 #define HR_PROBE_RETRY_MS        1000    // re-probe cadence while absent
 
 static bool     hr_present = false;
+// Set only when a shutdown write failed after the MAX30102 may have been
+// awake. Outside ACTIVE we retry at a bounded 1 Hz, so a transient I2C fault
+// cannot leave the optical LEDs/ADC powered indefinitely.
+static bool     hr_shutdown_pending = false;
 static bool     hr_in_contact = false;           // finger currently on the sensor
 static uint32_t hr_last_beat_ms;                 // 0 = no beat this session
 static uint32_t hr_intervals[HR_INTERVAL_HISTORY];
@@ -774,6 +826,11 @@ static bool hr_write_reg(uint8_t reg, uint8_t val)
     Wire.write(reg);
     Wire.write(val);
     return Wire.endTransmission() == 0;
+}
+
+static bool hr_enter_shutdown()
+{
+    return hr_write_reg(MAX_REG_MODE, 0x80);
 }
 
 // Quick liveness check: does anything at MAX30102_ADDR answer with the
@@ -832,13 +889,14 @@ static bool hr_wake()
     return hr_write_reg(MAX_REG_MODE, 0x03);   // SHDN=0, SpO2 mode
 }
 
-// Best-effort: sensor back to sleep, local state dropped. Failures ignored —
-// if the sensor was unplugged we still want our state cleared.
+// Best-effort: sensor back to sleep, local state dropped. If the write fails,
+// retain a bounded retry request; an unplugged sensor still clears local state.
 static void hr_sleep()
 {
-    hr_write_reg(MAX_REG_MODE, 0x80);
+    hr_shutdown_pending = !hr_enter_shutdown();
     hr_reset_detect();
     hr_last_beat_ms = 0;
+    hr_next_action_ms = hr_shutdown_pending ? millis() + HR_PROBE_RETRY_MS : 0;
 }
 
 // Insertion-sort small array in place (median-of-N over recent intervals).
@@ -919,17 +977,33 @@ static void hr_update()
             hr_sleep();
             hr_present = false;
             Serial.println("[hr] sensor OFF");
+        } else if (hr_shutdown_pending &&
+                   (int32_t)(now - hr_next_action_ms) >= 0) {
+            // A missing sensor costs one small I2C attempt per second; a
+            // transiently wedged but powered sensor is contained as soon as
+            // the bus recovers.
+            hr_shutdown_pending = !hr_enter_shutdown();
+            hr_next_action_ms = hr_shutdown_pending
+                ? now + HR_PROBE_RETRY_MS : 0;
         }
         return;
     }
 
     if (!hr_present) {
         if ((int32_t)(now - hr_next_action_ms) < 0) return;
-        if (hr_probe() && hr_configure() && hr_wake()) {
+        const bool probed = hr_probe();
+        const bool configured = probed && hr_configure();
+        const bool awake = configured && hr_wake();
+        if (awake) {
             hr_present = true;
+            hr_shutdown_pending = false;
             hr_next_action_ms = now;   // start polling immediately
             Serial.println("[hr] sensor ON");
         } else {
+            // Once probe() succeeded, a later configure/wake failure may have
+            // occurred after RESET cleared SHDN. Contain it immediately; a
+            // failed containment write remains armed for the non-ACTIVE path.
+            if (probed) hr_shutdown_pending = !hr_enter_shutdown();
             if (mfr_data[MFR_OFFSET_BPM] != MFR_BPM_MALFUNCTION)
                 Serial.println("[hr] sensor not responding -> broadcasting MALFUNCTION");
             mfr_data[MFR_OFFSET_BPM] = MFR_BPM_MALFUNCTION;
@@ -945,6 +1019,7 @@ static void hr_update()
     if (!hr_read_reg(MAX_REG_FIFO_WR_PTR, &wr, 1) ||
         !hr_read_reg(MAX_REG_FIFO_RD_PTR, &rd, 1)) {
         Serial.println("[hr] I/O failure -> re-probing");
+        hr_shutdown_pending = !hr_enter_shutdown();
         hr_reset_detect();
         mfr_data[MFR_OFFSET_BPM] = MFR_BPM_MALFUNCTION;
         hr_present = false;
@@ -960,6 +1035,7 @@ static void hr_update()
         uint8_t buf[5 * 6];
         if (!hr_read_reg(MAX_REG_FIFO_DATA, buf, (uint8_t)(n * 6))) {
             Serial.println("[hr] I/O failure -> re-probing");
+            hr_shutdown_pending = !hr_enter_shutdown();
             hr_reset_detect();
             mfr_data[MFR_OFFSET_BPM] = MFR_BPM_MALFUNCTION;
             hr_present = false;
