@@ -235,13 +235,17 @@ final class BLEScanner: NSObject, ObservableObject {
         // Seed SOS over GATT on every directly reachable band. Each newly
         // ACTIVE band then wake-floods that state through the bracelet mesh;
         // relay-only bands have no direct peripheral to command from iOS.
-        var sent = 0
+        var wakeOps: [PendingOp] = []
+        var seenPeripheralIDs = Set<UUID>()
         for (mesh, peripheral) in peripheralForMesh {
             guard bandsByMesh[mesh]?.isReachable == true else { continue }
-            enqueue(PendingOp(peripheral: peripheral, kind: .writeCmd(Self.cmdWake)))
-            sent += 1
+            guard seenPeripheralIDs.insert(peripheral.identifier).inserted else { continue }
+            wakeOps.append(PendingOp(peripheral: peripheral,
+                                     kind: .writeCmd(Self.cmdWake)))
         }
-        return sent
+        guard !wakeOps.isEmpty else { return 0 }
+        enqueueEmergencyWakeBurst(wakeOps)
+        return wakeOps.count
     }
 
     func blink(band: DiscoveredBand) {
@@ -250,6 +254,12 @@ final class BLEScanner: NSObject, ObservableObject {
     }
 
     private func fetchIdentity(peripheral: CBPeripheral) {
+        // The advert stream retries every five seconds. Without this gate a
+        // slow six-second connection can enqueue the same read repeatedly,
+        // wasting radio time and making later commands wait behind stale work.
+        let id = peripheral.identifier
+        if let inflight, isIdentityRead(inflight, for: id) { return }
+        guard !opQueue.contains(where: { isIdentityRead($0, for: id) }) else { return }
         enqueue(PendingOp(peripheral: peripheral, kind: .readIdentity))
     }
 
@@ -387,7 +397,7 @@ final class BLEScanner: NSObject, ObservableObject {
         // the old edge-only fetch was skipped forever) and a read that failed
         // (band briefly left ACTIVE, transient error) — instead of the row
         // sticking on "Loading…" for the whole session.
-        if isEmergency, hasIdentity, band.identity == nil,
+        if isEmergency, hasIdentity, band.identity == nil, busyCount == 0,
            let peripheral = peripheralForMesh[mesh] {
             let last = identityAttemptAt[mesh]
             if last == nil || now.timeIntervalSince(last!) >= Self.identityRetryAfter {
@@ -516,6 +526,60 @@ final class BLEScanner: NSObject, ObservableObject {
 
     fileprivate func enqueue(_ op: PendingOp) {
         opQueue.append(op)
+        recomputeBusyCount()
+        pumpQueue()
+    }
+
+    private func isIdentityRead(_ op: PendingOp, for peripheralID: UUID? = nil) -> Bool {
+        guard case .readIdentity = op.kind else { return false }
+        return peripheralID == nil || op.peripheral.identifier == peripheralID
+    }
+
+    private func isWake(_ op: PendingOp) -> Bool {
+        guard case .writeCmd(let command) = op.kind else { return false }
+        return command == Self.cmdWake
+    }
+
+    private func releaseIdentityRetry(for op: PendingOp) {
+        guard isIdentityRead(op),
+              let mesh = meshForPeripheral[op.peripheral.identifier] else { return }
+        // The pre-empted read did not complete; let a later ACTIVE advert
+        // re-arm it after the wake burst drains.
+        identityAttemptAt[mesh] = nil
+    }
+
+    /// SOS is the only time-critical GATT work. Put every wake ahead of pings,
+    /// discard auto-generated identity reads (they re-arm from advertisements),
+    /// and cancel an in-flight non-emergency connection instead of allowing one
+    /// unreachable identity target to hold the rescue queue for six seconds.
+    /// Connection teardown remains serialized, preserving the wrong-band write
+    /// safeguards; its bounded grace is at most 1.5 seconds.
+    private func enqueueEmergencyWakeBurst(_ wakeOps: [PendingOp]) {
+        let replacementIDs = Set(wakeOps.map { $0.peripheral.identifier })
+        var existingWakes: [PendingOp] = []
+        var deferredPings: [PendingOp] = []
+
+        for queued in opQueue {
+            if isIdentityRead(queued) {
+                releaseIdentityRetry(for: queued)
+            } else if isWake(queued) {
+                if !replacementIDs.contains(queued.peripheral.identifier) {
+                    existingWakes.append(queued)
+                }
+            } else {
+                deferredPings.append(queued)
+            }
+        }
+        opQueue = wakeOps + existingWakes + deferredPings
+
+        if let current = inflight, !isWake(current), !inflightFinishing {
+            releaseIdentityRetry(for: current)
+            // finishInflight() cancels a connecting/connected peripheral and
+            // advances only after didDisconnect (or teardownGrace), so no late
+            // callback can ever land on the first wake operation.
+            finishInflight()
+        }
+
         recomputeBusyCount()
         pumpQueue()
     }

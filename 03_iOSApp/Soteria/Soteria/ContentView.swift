@@ -15,11 +15,10 @@ struct ContentView: View {
     // Owned here so it survives list/map toggles while running.
     @StateObject private var survey = SurveyEngine()
     // Find ↔ Inject mode. The Inject-side scanner is a SECOND CBCentralManager
-    // (see InjectScanner.swift for why the two scanners stay separate); it is
-    // created here at launch but stays radio-silent until the operator first
-    // switches into Inject mode (activate()). Owned here — not by
-    // InjectModeView — so the Inject band list and its GATT queue survive
-    // mode flips.
+    // (see InjectScanner.swift for why the models/queues stay separate); it is
+    // created here at launch but stays radio/maintenance-silent until Inject is
+    // shown. Its model and GATT queue survive mode flips, while idle scanning is
+    // suspended whenever Find is frontmost.
     @State private var appMode: AppMode = .find
     // Depth-push mode transition (BETA 1.13, design handoff
     // `mode_transition_depth_push` 1d): when the flip happened. Stamped by
@@ -176,9 +175,13 @@ struct ContentView: View {
         .ignoresSafeArea(.container)
         .environment(\.modeFlipDate, modeFlipAt)
         .onChange(of: appMode) { _, newMode in
-            guard newMode == .inject else { return }
-            // First entry starts the Inject-side scanner; afterwards a no-op.
-            injectScanner.activate()
+            if newMode == .inject {
+                injectScanner.activate()
+            } else {
+                // Preserve queued writes/confirmations, but suspend the second
+                // scanner and its maintenance loop as soon as that work drains.
+                injectScanner.deactivate()
+            }
             // The survey deliberately keeps RUNNING through a mode flip —
             // same contract as switching from the map to the list within
             // Find mode. Ending it here would force the compass re-anchor

@@ -9,12 +9,12 @@
 //  trimmed to what an injector needs (no heart-rate, no SOS, no mesh keying:
 //  bands are keyed by CBPeripheral and relayed foreign payloads are dropped).
 //
-//  It runs alongside the Find-side scanner as a SECOND CBCentralManager.
+//  It uses a SECOND CBCentralManager alongside the Find-side scanner.
 //  That is deliberate: the two scanners have incompatible band models (mesh
 //  originator-id keyed vs peripheral keyed) and battle-tested GATT queues —
-//  merging them would risk both. iOS shares the underlying radio scan, so the
-//  duplicate cost is per-advert parsing only, and scanning here is gated on
-//  activate(): nothing runs until the operator first enters Inject mode.
+//  merging them would risk both. iOS shares the underlying radio scan, but the
+//  second parser/1 Hz maintenance loop still cost CPU: both are now gated to
+//  Inject being visible or unfinished GATT/confirmation work.
 //
 //  The band has three states (broadcast in the adv state byte):
 //    STANDBY (0x00) — radio asleep, ~3 s adv. Identity writes work but the
@@ -79,14 +79,15 @@ final class InjectScanner: NSObject, ObservableObject {
     private var rssiSamples: [UUID: [(Date, Int)]] = [:]
 
     // The merged app creates its one InjectScanner at launch (owned by
-    // ContentView, alongside the Find scanner) but must not spend radio/CPU
-    // on Inject-mode work the operator may never open. Scanning is gated on
-    // activate(), called on the first switch into Inject mode. Once activated
-    // the scanner stays live across mode flips — stopping it on every flip
-    // would tear down in-flight GATT ops and the advert-based identity
-    // confirmations that follow them. The one exception is backgrounding:
-    // see pauseForBackground().
+    // ContentView, alongside the Find scanner) but must not spend radio/CPU on
+    // Inject work the operator cannot see. Activity is reconciled from three
+    // facts: whether Inject is visible, whether the app is backgrounded, and
+    // whether GATT/advert-confirmation work is unfinished. A mode flip never
+    // tears down real work; once that work drains, the duplicate scan and 1 Hz
+    // maintenance task stop automatically until Inject is shown again.
     private var activated = false
+    private var modeActive = false
+    private var inBackground = false
 
     // BLE ops (identity writes + single-byte commands) are serialized one at
     // a time: connect → discover → write → disconnect → next. The two op
@@ -139,27 +140,44 @@ final class InjectScanner: NSObject, ObservableObject {
     override init() {
         super.init()
         central = CBCentralManager(delegate: self, queue: Self.bleQueue)
-        startReachabilityLoop()
     }
 
-    /// First entry into Inject mode. Idempotent; starts scanning (or arms it,
-    /// if Bluetooth isn't powered on yet — centralManagerDidUpdateState
-    /// retries startScanning on the power-on transition).
+    /// Enter/re-enter Inject mode. Starts the gated scan and maintenance loop
+    /// (or arms them for centralManagerDidUpdateState if Bluetooth is off).
     func activate() {
-        guard !activated else { return }
         activated = true
-        startScanning()
+        modeActive = true
+        reconcileActivity()
     }
 
-    // Set while the scan is deliberately paused in the background. Guards
-    // startScanning() so a Bluetooth state bounce while backgrounded
-    // (centralManagerDidUpdateState → .poweredOn) can't silently restart the
-    // paused scan and leave it running for hours. Cleared only by the
-    // deliberate foreground/refresh paths.
-    private var pausedForBackground = false
+    /// Leaving Inject keeps any already-enqueued write or advert confirmation
+    /// alive, but turns the duplicate scan/maintenance off as soon as idle.
+    func deactivate() {
+        modeActive = false
+        reconcileActivity()
+    }
+
+    private var hasPendingWork: Bool {
+        inflight != nil || !opQueue.isEmpty || !identityConfirmationTasks.isEmpty
+    }
+
+    private var shouldMonitor: Bool {
+        activated && ((modeActive && !inBackground) || hasPendingWork)
+    }
+
+    private func reconcileActivity() {
+        if shouldMonitor {
+            startReachabilityLoop()
+            startScanning()
+        } else {
+            stopScanning()
+            reachabilityTask?.cancel()
+            reachabilityTask = nil
+        }
+    }
 
     func startScanning() {
-        guard activated, !pausedForBackground, central.state == .poweredOn else { return }
+        guard shouldMonitor, central.state == .poweredOn else { return }
         if central.isScanning {
             isScanning = true
             return
@@ -176,30 +194,18 @@ final class InjectScanner: NSObject, ObservableObject {
         isScanning = false
     }
 
-    /// Backgrounding. The standalone Inject app had no BLE background mode,
-    /// so iOS simply suspended its scan; the merged binary runs under
-    /// Soteria's `bluetooth-central` mode, and without this an activated
-    /// Inject scan would keep burning phone battery in the background for
-    /// the rest of the session. Pause it unless the radio is still needed —
-    /// a GATT op in flight/queued, or a pending advert-based identity
-    /// confirmation (which can ONLY complete by hearing adverts). If a
-    /// confirmation finishes while backgrounded the scan runs on until the
-    /// next background transition — rare and bounded. `activated` stays
-    /// latched; ContentView's foreground handler re-arms via
-    /// resumeFromForeground().
+    /// Backgrounding. Keep the radio only while real GATT/advert confirmation
+    /// work remains; reconcileActivity() stops it immediately when that work
+    /// finishes, instead of waiting for another scene transition.
     func pauseForBackground() {
-        guard activated,
-              inflight == nil, opQueue.isEmpty,
-              identityConfirmationTasks.isEmpty else { return }
-        pausedForBackground = true
-        stopScanning()
+        inBackground = true
+        reconcileActivity()
     }
 
-    /// Foreground: lift the background pause and re-arm the scan (no-op if
-    /// never activated; startScanning also tolerates Bluetooth being off).
+    /// Foreground: resume only if Inject is visible or unfinished work exists.
     func resumeFromForeground() {
-        pausedForBackground = false
-        startScanning()
+        inBackground = false
+        reconcileActivity()
     }
 
     func refresh() {
@@ -224,10 +230,9 @@ final class InjectScanner: NSObject, ObservableObject {
         bands = []
 
         if central.isScanning { central.stopScan() }
-        // Refresh is a deliberate foreground action — it must always be able
-        // to restart the scan, so it also lifts any background pause.
-        pausedForBackground = false
-        startScanning()
+        // Refresh is a visible Inject action; the activity gate restarts the
+        // scan without changing the scene/background truth.
+        reconcileActivity()
     }
 
     // MARK: - Public ops
@@ -378,6 +383,7 @@ final class InjectScanner: NSObject, ObservableObject {
         // reflects the new state. Done here (not in the write callback) so
         // the UI doesn't flicker green-then-grey-then-green if the adv hasn't
         // caught up yet.
+        var activityNeedsReconcile = false
         if previousState != state {
             if previousState == .inject,
                state == .standby,
@@ -387,6 +393,7 @@ final class InjectScanner: NSObject, ObservableObject {
                 identityConfirmationTasks[id] = nil
                 expectedIdentityAfterWrite[id] = nil
                 injectionStatus[id] = .success(at: Date())
+                activityNeedsReconcile = true
             }
             switch injectionStatus[id] {
             case .waking where state == .inject:      injectionStatus[id] = .idle
@@ -404,6 +411,7 @@ final class InjectScanner: NSObject, ObservableObject {
         }
 
         schedulePublish()
+        if activityNeedsReconcile { reconcileActivity() }
     }
 
     // Per-advert publishes are coalesced to ~5 fps (see publishScheduled).
@@ -440,7 +448,8 @@ final class InjectScanner: NSObject, ObservableObject {
     }
 
     private func startReachabilityLoop() {
-        reachabilityTask?.cancel()
+        guard reachabilityTask == nil else { return }
+        recomputeReachability()
         reachabilityTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
@@ -502,6 +511,7 @@ final class InjectScanner: NSObject, ObservableObject {
             injectionStatus[op.peripheral.identifier] = start
         }
         opQueue.append(op)
+        reconcileActivity()
         pumpQueue()
     }
 
@@ -637,6 +647,7 @@ final class InjectScanner: NSObject, ObservableObject {
             // session (e.g. after a Cancel raced a deferred flash commit,
             // ingest maps .cancelling → .idle and the guards below bail).
             self.identityConfirmationTasks[id] = nil
+            defer { self.reconcileActivity() }
             guard self.expectedIdentityAfterWrite[id] == expected else { return }
             self.expectedIdentityAfterWrite[id] = nil
             guard case .sending = (self.injectionStatus[id] ?? .idle) else { return }
@@ -654,6 +665,7 @@ final class InjectScanner: NSObject, ObservableObject {
         inflight = nil
         inflightFinishing = false
         pumpQueue()
+        reconcileActivity()
     }
 }
 
@@ -664,7 +676,7 @@ extension InjectScanner: CBCentralManagerDelegate {
         Task { @MainActor in
             self.state = central.state
             if central.state == .poweredOn {
-                self.startScanning()
+                self.reconcileActivity()
             } else {
                 self.isScanning = false
             }

@@ -324,8 +324,11 @@ form on an SOS-locked band. It categorizes only from a band's own hop-0 adverts.
   in the last 5 s, mean RSSI on that route). Legacy (<19 B) packets → name-derived id + hop 0.
   Serial GATT queue: **6 s per-op timeout** — iOS never times out a pending connect, and without it
   an out-of-range connect wedges the queue and the SOS button. SOS "busy" counts only pending
-  `CMD_WAKE` ops (a ping doesn't disable SOS). Identity re-fetches on a **5 s throttle** while a
-  band is in SOS with identity stored but unread. INJECT uses the fast-adv **5 s "lost"** threshold,
+  `CMD_WAKE` ops (a ping doesn't disable SOS). A wake burst is inserted ahead of pings, drops
+  auto-generated identity reads, and safely cancels an in-flight non-emergency op through the
+  existing disconnect/grace barrier; identity reads de-duplicate per peripheral and re-arm after
+  the wakes drain. Identity re-fetches on a **5 s throttle** while a band is in SOS with identity
+  stored but unread. INJECT uses the fast-adv **5 s "lost"** threshold,
   not 15 s. Per-advert publishes coalesce to **~5 fps** so allow-duplicates can't freeze the UI.
 - **Caveats:** relayed RSSI is distance to the nearest relay, not the victim. Per-band commands
   (ping, and the *initial* SOS) are single-hop GATT — only the SOS *state* floods, so you can't
@@ -406,12 +409,13 @@ BNDI/BNDN, session persistence, Live Activity feed); Inject keys by CBPeripheral
 identity-write queue, advert-based write confirmation). iOS shares the underlying radio scan, so
 the duplicate cost is per-advert parsing only.
 
-`InjectScanner` is created at launch but radio-silent until `activate()` on the first switch into
-Inject mode; after that it is never stopped by mode flips (stopping would tear down in-flight GATT
-ops and the 10 s advert-based identity confirmations). It IS paused on backgrounding when idle
-(`pauseForBackground()` — no op in flight or queued, no pending confirmation) and re-armed on
-foreground, because the merged binary runs under Soteria's `bluetooth-central` background mode,
-which the standalone Inject app never had.
+`InjectScanner` is created at launch but scan/maintenance-silent until `activate()` shows Inject.
+Leaving Inject calls `deactivate()`: its model/drafts survive and unfinished GATT or 10 s
+advert-confirmation work is never torn down, but the second scan and 1 Hz reachability task stop as
+soon as that work drains. Backgrounding applies the same work-aware gate, and completion while
+backgrounded stops activity immediately rather than waiting for another scene transition. This is
+important because the merged binary has Soteria's `bluetooth-central` background mode, which the
+standalone Inject app never had.
 
 Deliberately near-identical behaviour: same UUID/characteristics/parser; same reachability
 thresholds (**30 s unreachable; "lost" at 5 s for fast-adv states ACTIVE/INJECT, 15 s for

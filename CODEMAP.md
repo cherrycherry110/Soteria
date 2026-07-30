@@ -27,7 +27,7 @@ Xcode uses filesystem-synchronized groups: a new `.swift` file here is picked up
 | File | Holds |
 |---|---|
 | `SoteriaApp.swift` | `@main`, the single window |
-| `ContentView.swift` | mode switch root, Find surface, the scanners/survey/draft state that must survive a mode flip, scenePhase + SOS lifecycle guards |
+| `ContentView.swift` | mode switch root, Find surface, flip-surviving scanner/survey/draft state, Inject visibility gating, scenePhase + SOS lifecycle guards |
 | `BuildInfo.swift` | `stage` / `version` / `date` — **bump on every `.swift` edit** |
 | `AppModeSwitcher.swift` | `AppMode`, `AppModePicker`, `AppModeSwitcher` (the top-left glass bubble) |
 | `ModeTransition.swift` | the depth-push flip animation |
@@ -39,7 +39,7 @@ Xcode uses filesystem-synchronized groups: a new `.swift` file here is picked up
 
 | File | Holds |
 |---|---|
-| `BLEScanner.swift` | Find-side CoreBluetooth: advert parsing, mesh keying, BNDI reassembly, BNDN edges, GATT op queue, reachability |
+| `BLEScanner.swift` | Find-side CoreBluetooth: advert parsing, mesh keying, BNDI/BNDN, SOS-priority GATT queue, reachability |
 | `BandModels.swift` | `PersonIdentity`, `DiscoveredBand`, `MeshEdge` — the Find-side wire/model types |
 | `BandRow.swift` | the canonical band bubble (reused by the map's detail card) |
 | `SOSDomeButton.swift` | `SOSHaptics` + the hold-to-arm SOS dome |
@@ -51,7 +51,7 @@ Xcode uses filesystem-synchronized groups: a new `.swift` file here is picked up
 |---|---|
 | `InjectView.swift` | `InjectModeView` — sections, toolbar, categorization |
 | `InjectBandRow.swift` | the per-band expandable row + form (`Equatable` conformance is load-bearing) |
-| `InjectScanner.swift` | Inject-side CoreBluetooth: peripheral keying, identity write queue, advert-based confirmation, retries |
+| `InjectScanner.swift` | Inject-side CoreBluetooth: peripheral keying, identity queue/confirmation/retries, visibility/work-gated scanning |
 | `InjectModels.swift` | `BandState`, `InjectBand`, `InjectionStatus` |
 | `IdentityDraft.swift` | the form draft **and `payload()`** — the single source of draft validity and the identity wire encoder |
 

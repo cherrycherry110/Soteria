@@ -12,6 +12,6 @@
 enum BuildInfo {
     // Version counter reset 2026-07-18: ALPHA 6.2.1 → BETA 1.0 (user call).
     static let stage   = "BETA"
-    static let version = "1.14.1"
-    static let date    = "2026-07-27 02:06"
+    static let version = "1.14.2"
+    static let date    = "2026-07-30 16:18"
 }
