@@ -800,8 +800,8 @@ static uint8_t nbr_build_pkt(uint8_t* out)
 
 static bool     hr_present = false;
 // Set only when a shutdown write failed after the MAX30102 may have been
-// awake. Outside ACTIVE we retry at a bounded 1 Hz, so a transient I2C fault
-// cannot leave the optical LEDs/ADC powered indefinitely.
+// awake. Outside ACTIVE we make one deferred retry; that contains a transient
+// bus error without polling an unplugged sensor forever on band power.
 static bool     hr_shutdown_pending = false;
 static bool     hr_in_contact = false;           // finger currently on the sensor
 static uint32_t hr_last_beat_ms;                 // 0 = no beat this session
@@ -979,12 +979,12 @@ static void hr_update()
             Serial.println("[hr] sensor OFF");
         } else if (hr_shutdown_pending &&
                    (int32_t)(now - hr_next_action_ms) >= 0) {
-            // A missing sensor costs one small I2C attempt per second; a
-            // transiently wedged but powered sensor is contained as soon as
-            // the bus recovers.
-            hr_shutdown_pending = !hr_enter_shutdown();
-            hr_next_action_ms = hr_shutdown_pending
-                ? now + HR_PROBE_RETRY_MS : 0;
+            // One delayed second chance catches a transient bus error. Clear
+            // the request regardless so a physically unplugged module cannot
+            // create a permanent 1 Hz I2C wake-up in STANDBY.
+            hr_shutdown_pending = false;
+            (void)hr_enter_shutdown();
+            hr_next_action_ms = 0;
         }
         return;
     }
@@ -1497,6 +1497,16 @@ void setup()
 #endif
     Wire.begin();
     Wire.setClock(400000);
+
+    // A watchdog/MCU reset does not necessarily reset the separately powered
+    // MAX30102. Probe once and force SHDN before loading the persisted band
+    // state, so a reboot into STANDBY cannot inherit an optical conversion left
+    // running by the previous process. No repeated boot polling when absent.
+    if (hr_probe()) {
+        hr_shutdown_pending = !hr_enter_shutdown();
+        hr_next_action_ms = hr_shutdown_pending
+            ? millis() + HR_PROBE_RETRY_MS : 0;
+    }
 
     InternalFS.begin();
     sos_load();
