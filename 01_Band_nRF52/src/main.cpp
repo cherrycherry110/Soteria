@@ -110,6 +110,21 @@ using namespace Adafruit_LittleFS_Namespace;
 #define MLOGLN(s)   do {} while (0)
 #endif
 
+// MAX30102 diagnostics can recur under contact/bus faults, and a connected USB
+// host that stops draining CDC can leave Serial.write() yielding forever once
+// its FIFO fills. Keep loop-path HR writes out of production; enable them only
+// for an actively monitored bench session.
+#ifndef HR_LOG
+#define HR_LOG 0
+#endif
+#if HR_LOG
+#define HLOGF(...)  Serial.printf(__VA_ARGS__)
+#define HLOGLN(s)   Serial.println(s)
+#else
+#define HLOGF(...)  do {} while (0)
+#define HLOGLN(s)   do {} while (0)
+#endif
+
 // ---- LED ---------------------------------------------------------------------
 // Pro Micro nRF52840 (nice!nano-class clone): onboard LED0 = nRF P0.15, which is
 // Arduino pin 24 in the Feather board map (labeled "SPI MISO"). LED_BUILTIN
@@ -924,7 +939,7 @@ static void hr_process_sample(uint32_t ir)
     // and doesn't leave a stale BPM on air.
     if (ir < HR_PRESENCE_THRESHOLD) {
         if (hr_in_contact) {
-            Serial.println("[hr] no finger");
+            HLOGLN("[hr] no finger");
             hr_reset_detect();
         }
         return;
@@ -958,8 +973,8 @@ static void hr_process_sample(uint32_t ir)
             // Clamp at 254 — 255 is reserved for the malfunction sentinel.
             mfr_data[MFR_OFFSET_BPM] = (uint8_t)(hr_bpm > 254 ? 254 : hr_bpm);
 
-            Serial.printf("[hr] beat: interval=%4lu ms  BPM=%3lu\n",
-                          (unsigned long)interval_ms, (unsigned long)hr_bpm);
+            HLOGF("[hr] beat: interval=%4lu ms  BPM=%3lu\n",
+                  (unsigned long)interval_ms, (unsigned long)hr_bpm);
         }
     }
     hr_last_beat_ms = now;
@@ -976,7 +991,7 @@ static void hr_update()
         if (hr_present) {
             hr_sleep();
             hr_present = false;
-            Serial.println("[hr] sensor OFF");
+            HLOGLN("[hr] sensor OFF");
         } else if (hr_shutdown_pending &&
                    (int32_t)(now - hr_next_action_ms) >= 0) {
             // One delayed second chance catches a transient bus error. Clear
@@ -998,14 +1013,14 @@ static void hr_update()
             hr_present = true;
             hr_shutdown_pending = false;
             hr_next_action_ms = now;   // start polling immediately
-            Serial.println("[hr] sensor ON");
+            HLOGLN("[hr] sensor ON");
         } else {
             // Once probe() succeeded, a later configure/wake failure may have
             // occurred after RESET cleared SHDN. Contain it immediately; a
             // failed containment write remains armed for the non-ACTIVE path.
             if (probed) hr_shutdown_pending = !hr_enter_shutdown();
             if (mfr_data[MFR_OFFSET_BPM] != MFR_BPM_MALFUNCTION)
-                Serial.println("[hr] sensor not responding -> broadcasting MALFUNCTION");
+                HLOGLN("[hr] sensor not responding -> broadcasting MALFUNCTION");
             mfr_data[MFR_OFFSET_BPM] = MFR_BPM_MALFUNCTION;
             hr_next_action_ms = now + HR_PROBE_RETRY_MS;
         }
@@ -1018,7 +1033,7 @@ static void hr_update()
     uint8_t wr = 0, rd = 0;
     if (!hr_read_reg(MAX_REG_FIFO_WR_PTR, &wr, 1) ||
         !hr_read_reg(MAX_REG_FIFO_RD_PTR, &rd, 1)) {
-        Serial.println("[hr] I/O failure -> re-probing");
+        HLOGLN("[hr] I/O failure -> re-probing");
         hr_shutdown_pending = !hr_enter_shutdown();
         hr_reset_detect();
         mfr_data[MFR_OFFSET_BPM] = MFR_BPM_MALFUNCTION;
@@ -1034,7 +1049,7 @@ static void hr_update()
         int n = avail > 5 ? 5 : avail;
         uint8_t buf[5 * 6];
         if (!hr_read_reg(MAX_REG_FIFO_DATA, buf, (uint8_t)(n * 6))) {
-            Serial.println("[hr] I/O failure -> re-probing");
+            HLOGLN("[hr] I/O failure -> re-probing");
             hr_shutdown_pending = !hr_enter_shutdown();
             hr_reset_detect();
             mfr_data[MFR_OFFSET_BPM] = MFR_BPM_MALFUNCTION;

@@ -548,12 +548,12 @@ final class BLEScanner: NSObject, ObservableObject {
         identityAttemptAt[mesh] = nil
     }
 
-    /// SOS is the only time-critical GATT work. Put every wake ahead of pings,
-    /// discard auto-generated identity reads (they re-arm from advertisements),
-    /// and cancel an in-flight non-emergency connection instead of allowing one
-    /// unreachable identity target to hold the rescue queue for six seconds.
-    /// Connection teardown remains serialized, preserving the wrong-band write
-    /// safeguards; its bounded grace is at most 1.5 seconds.
+    /// SOS is the only time-critical queued GATT work. Put every wake ahead of
+    /// pings and discard auto-generated identity reads (they re-arm from
+    /// advertisements). Deliberately do NOT force-preempt the current op:
+    /// CoreBluetooth callbacks carry a peripheral but no operation generation,
+    /// so a late callback after teardown grace could be mistaken for a new wake
+    /// on the same band. The existing current-op timeout remains the safe bound.
     private func enqueueEmergencyWakeBurst(_ wakeOps: [PendingOp]) {
         let replacementIDs = Set(wakeOps.map { $0.peripheral.identifier })
         var existingWakes: [PendingOp] = []
@@ -571,14 +571,6 @@ final class BLEScanner: NSObject, ObservableObject {
             }
         }
         opQueue = wakeOps + existingWakes + deferredPings
-
-        if let current = inflight, !isWake(current), !inflightFinishing {
-            releaseIdentityRetry(for: current)
-            // finishInflight() cancels a connecting/connected peripheral and
-            // advances only after didDisconnect (or teardownGrace), so no late
-            // callback can ever land on the first wake operation.
-            finishInflight()
-        }
 
         recomputeBusyCount()
         pumpQueue()

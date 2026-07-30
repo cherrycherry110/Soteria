@@ -254,7 +254,10 @@ usbmodem device attached — plug in one at a time, or pass `--upload-port`.
   Beat detection: **SparkFun MAX3010x PBA** (`heartRate.h` via `lib_deps`; our
   register driver stays, the MAX30105 class is unused) plus our interval window and median-of-5.
   Samples are fed as `ir >> 2` — the PBA DC estimator computes `(x << 15)` in 32-bit and overflows
-  on raw 18-bit samples ≥ 2^16.
+  on raw 18-bit samples ≥ 2^16. Sensor faults and MCU resets make a best-effort SHDN write so a
+  failed read cannot silently leave optical conversion running. Loop-path HR USB diagnostics are
+  production-off (`HR_LOG=0`) because an attached host that stops draining CDC can stall `loop()`;
+  compile with `-D HR_LOG=1` only for an actively monitored bench session.
 - **M4 done** — identity via **`InternalFS` (LittleFS)**: `/identity` + verified `/identity.tmp`
   replacement, full per-state gating (`mfr[11]` mirrors storage). Authorize callbacks run with
   `useAdaCallback=false` (synchronous SD context); flash writes are deferred into `loop()`.
@@ -324,11 +327,12 @@ form on an SOS-locked band. It categorizes only from a band's own hop-0 adverts.
   in the last 5 s, mean RSSI on that route). Legacy (<19 B) packets → name-derived id + hop 0.
   Serial GATT queue: **6 s per-op timeout** — iOS never times out a pending connect, and without it
   an out-of-range connect wedges the queue and the SOS button. SOS "busy" counts only pending
-  `CMD_WAKE` ops (a ping doesn't disable SOS). A wake burst is inserted ahead of pings, drops
-  auto-generated identity reads, and safely cancels an in-flight non-emergency op through the
-  existing disconnect/grace barrier; identity reads de-duplicate per peripheral and re-arm after
-  the wakes drain. Identity re-fetches on a **5 s throttle** while a band is in SOS with identity
-  stored but unread. INJECT uses the fast-adv **5 s "lost"** threshold,
+  `CMD_WAKE` ops (a ping doesn't disable SOS). A wake burst is inserted ahead of queued pings and
+  drops queued auto-generated identity reads; it deliberately does **not** force-preempt the
+  current op because CoreBluetooth callbacks have no operation-generation token, so a late
+  same-peripheral callback could otherwise complete the wrong op. Identity reads de-duplicate per
+  peripheral and re-arm after the wakes drain. Identity re-fetches on a **5 s throttle** while a
+  band is in SOS with identity stored but unread. INJECT uses the fast-adv **5 s "lost"** threshold,
   not 15 s. Per-advert publishes coalesce to **~5 fps** so allow-duplicates can't freeze the UI.
 - **Caveats:** relayed RSSI is distance to the nearest relay, not the victim. Per-band commands
   (ping, and the *initial* SOS) are single-hop GATT — only the SOS *state* floods, so you can't
