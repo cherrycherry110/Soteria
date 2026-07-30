@@ -3,9 +3,6 @@ name: HRM iOS build verification
 # Manual-only to keep private-repository macOS usage deliberate and bounded.
 on:
   workflow_dispatch:
-  # Temporary while this workflow is introduced from a feature branch. Remove
-  # before merge so subsequent macOS runs are manual and deliberate.
-  pull_request:
 
 permissions:
   contents: read

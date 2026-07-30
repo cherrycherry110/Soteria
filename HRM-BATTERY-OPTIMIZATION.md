@@ -59,9 +59,9 @@ To avoid weakening rescue behavior, this pass does **not** change:
 
 ## Automated verification
 
-- Firmware: PlatformIO `band_nrf52` build succeeds for `adafruit_feather_nrf52840`.
+- Firmware: a clean PlatformIO `band_nrf52` build succeeds for `adafruit_feather_nrf52840` with the pinned Nordic platform and MAX3010x library (17,472 B RAM; 140,680 B flash). The two warnings are inside the pinned upstream SparkFun library.
 - BLE contract: all 4 test groups / 10 vectors pass.
-- iOS: private GitHub Actions macOS/Xcode simulator build workflow added; baseline and changed-source builds succeed with Xcode 26.5. The only observed warning is the repository-documented AppIntents metadata warning.
+- iOS: private GitHub Actions macOS/Xcode simulator build workflow added; baseline and final changed-source builds succeed with Xcode 26.5. Final run: <https://github.com/cherrycherry110/Soteria/actions/runs/30552443473>. The only observed warning is the repository-documented AppIntents metadata warning. The checked-in workflow is manual-only to bound private-repository macOS usage.
 - Critical macro comparison against the checkpoint shows no radio, relay, advertising, sensing, or timing constant changes; only the new `HR_LOG` compile-time diagnostics gate was added.
 
 ## Required physical validation before deployment
