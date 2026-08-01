@@ -25,7 +25,7 @@ as-is.**
 | Battery | **LIR3048, tabbed** (Ø 30 × 4.8 mm, 3.6–3.7 V, 280–300 mAh) | 2.5× the LIR2450 in the same thickness; 96 h SOS covered even at a 3 mA average (~20× the target draw). Charge: 4.2 V, 0.2C ≈ 60 mA standard. ~300 cycles. Bare cell — **no built-in protection** (see power tree). |
 | USB | **Permanent USB-C, with data** | Supersedes the roadmap's "no USB on final". nRF native USB keeps the exact dev workflow (UF2 bootloader, `pio` serial DFU, serial monitor) on the custom board forever. |
 | USB charger | **BQ21040DBVR** (SOT-23-6 — the "DSQR" order code doesn't exist) + 10 k NTC **β = 3370** (103AT-2 class; the BQ21040 thresholds assume it) at the cell | Chosen over MCP73831 because it has a **TS input**: LIR chemistry must only charge at 0–45 °C and the MCP has no temp guard. It DOES have an open-drain **/CHG** status output (pin 3) → `CHG_STAT` GPIO (see note below). Fixed 4.2 V; R_ISET ≈ 9 kΩ → ~60 mA (0.2C). MCP73831T-2ACI is the drop-in fallback if sourcing fails. |
-| Fuel gauge | **MAX17048G+T10** | ~3 µA hibernate, I²C on the same bus as the MAX30102, replaces the placeholder battery byte at mfr offset 10 (currently randomized per boot). Handles solar charge/discharge SoC cleanly. |
+| Fuel gauge | **MAX17048G+T10** | ~3 µA hibernate, I²C on the same bus as the MAX30102. The prototype and rev-A firmware publish its validated SOC at mfr offset 10 (`0xFF` when unavailable). Handles solar charge/discharge SoC cleanly. |
 | HR sensor | **MAX30102EFD+** (bare, not the purple breakout) | Existing firmware driver. VDD 1.8 V from a dedicated LDO; VLED from the system rail (VSYS). Pins 5/6 are **N.C. on the '02** (the R_DRV/IR_DRV pinouts circulating online are the MAX30101) — pads soldered for mechanics, electrically floating. |
 | 1.8 V rail | **TPS7A02 (1.8 V, SOT-23-5 class)** | 25 nA Iq. Deliberately independent of the BQ25570's buck (which stays unpopulated) so the sensor survives any harvester bring-up drama. |
 | Indicators | **No LEDs anywhere.** Find-me = **SMD piezo buzzer** | Tom's call: zero LEDs in the product. `CMD_BLINK` drives a beep pattern instead — audible find-me actually beats light through rubble. Charge status goes to a GPIO (BQ21040's /CHG → `CHG_STAT`, see note below), not an LED. |
@@ -36,6 +36,13 @@ as-is.**
 > to `CHG_STAT` (P0.17). Combined with VBUS detection (the nRF sees USB power directly) firmware
 > gets full charge presence/state; the MAX17048's charge-rate sign remains a cross-check. The
 > MCP73831 fallback's STAT pin maps onto the same GPIO.
+>
+> **Shared-I²C safety:** firmware uses finite TWIM deadlines plus bounded RESUME→STOP/reset/bus-clear
+> recovery for MAX17048 and MAX30102, including one pre-START attempt per continuous line-low
+> episode. A hard SDA/SCL short can still remove both sensors; rev-A
+> release testing must inject faults before START and during a live transfer and verify the BLE/SOS
+> control loop continues. If independent HR survival is required under a gauge electrical fault,
+> separate the gauge controller/pins or add an isolating bus switch in a later revision.
 
 ## Power tree
 
@@ -137,16 +144,16 @@ skin
 ```
 ≈ 13–14 mm tall, Ø ~34 mm outer. USB-C port through the side wall.
 
-## Firmware changes needed (no BLE contract change — iOS apps untouched)
+## Rev-A firmware changes still needed (BLE payload layout unchanged)
 
 - `#ifdef BOARD_SOTERIA_A` pin-map block in `01_Band_nRF52/src/main.cpp` (pins per the signal
   table above: SDA=P0.24, SCL=P0.22, HR_INT=P0.20, BUZZ=P0.13, GAUGE_ALRT=P0.16,
   CHG_STAT=P0.17, TP1=P0.06, TP2=P0.08): `Wire.setPins()`, BUZZ pin, HR_INT pin, VBUS detect.
 - LED code paths → buzzer PWM (same call sites, different actuator; `CMD_BLINK` semantics
   unchanged on the wire).
-- MAX17048 read (tiny I²C driver, ~20 lines) → real `mfr_data[10]` battery %, replacing the
-  per-boot random placeholder. Read it on the STANDBY 10 s tick — update the byte in place,
-  don't restart adv (see the `notify_task` quirk in CLAUDE.md).
+- Reuse the implemented MAX17048 VERSION/VCELL/SOC driver and `mfr_data[10]` telemetry on the
+  rev-A I²C pin map. Its one-minute poll and `0xFF` unavailable sentinel preserve the payload
+  layout; the iOS consumers already display valid percentages and clear stale values on `0xFF`.
 - Charge status from /CHG (`CHG_STAT`, active-low open-drain) + VBUS detect.
 - UICR: REGOUT0 = 3.3 V + REG0 DC/DC enable (VSYS feeds VDDH); verify the Adafruit core runs
   LFCLK from the external crystal.

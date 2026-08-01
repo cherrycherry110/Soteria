@@ -232,9 +232,6 @@ final class BLEScanner: NSObject, ObservableObject {
     /// nothing could be commanded.
     @discardableResult
     func wakeAll() -> Int {
-        // Seed SOS over GATT on every directly reachable band. Each newly
-        // ACTIVE band then wake-floods that state through the bracelet mesh;
-        // relay-only bands have no direct peripheral to command from iOS.
         var wakeOps: [PendingOp] = []
         var seenPeripheralIDs = Set<UUID>()
         for (mesh, peripheral) in peripheralForMesh {
@@ -244,6 +241,7 @@ final class BLEScanner: NSObject, ObservableObject {
                                      kind: .writeCmd(Self.cmdWake)))
         }
         guard !wakeOps.isEmpty else { return 0 }
+
         enqueueEmergencyWakeBurst(wakeOps)
         return wakeOps.count
     }
@@ -329,7 +327,8 @@ final class BLEScanner: NSObject, ObservableObject {
                         rawRssi: Int,
                         isEmergency: Bool,
                         rawBpm: Int,
-                        beatAge: Int?,
+                        measurementAge: Int?,
+                        hasFullMeasurementAge: Bool,
                         battery: Int?,
                         hasIdentity: Bool) {
         let now = Date()
@@ -360,10 +359,12 @@ final class BLEScanner: NSObject, ObservableObject {
         band.lastReceivedBpm = rawBpm
         band.hasIdentity = hasIdentity
         band.canConnect = peripheralForMesh[mesh] != nil
-        if let battery { band.battery = battery }
+        // nil is meaningful: firmware publishes 0xFF after stale/failed gauge
+        // reads, so replace any previous percentage instead of retaining it.
+        band.battery = battery
 
-        if let age = beatAge {
-            if age < 254 || band.lastBeatTime == nil {
+        if let age = measurementAge {
+            if hasFullMeasurementAge || age < 254 || band.lastBeatTime == nil {
                 band.lastBeatTime = now.addingTimeInterval(-TimeInterval(age))
             }
         } else {
@@ -375,8 +376,17 @@ final class BLEScanner: NSObject, ObservableObject {
             band.bpm = bandBpmMalfunction
             band.bpmUpdatedAt = nil
         case 1...254:
-            band.bpm = rawBpm
-            band.bpmUpdatedAt = now
+            // A duty-cycled band repeats its last completed BPM while the
+            // MAX30102 rests. Anchor freshness to measurement age, not packet
+            // arrival, or every repeated advert would make an old reading look
+            // newly sampled or briefly republish it between 1 Hz stale checks.
+            let bpmIsFresh = measurementAge.map {
+                TimeInterval($0) < Self.bpmStaleAfter
+            } ?? false
+            band.bpm = bpmIsFresh ? rawBpm : 0
+            band.bpmUpdatedAt = measurementAge.map {
+                now.addingTimeInterval(-TimeInterval($0))
+            }
         default:    // 0
             if band.bpm == bandBpmMalfunction {
                 band.bpm = 0
@@ -809,17 +819,21 @@ extension BLEScanner: CBCentralManagerDelegate {
                         rawRssi: rawRssi,
                         isEmergency: parsed.isEmergency,
                         rawBpm: parsed.bpm,
-                        beatAge: parsed.beatAge,
+                        measurementAge: parsed.measurementAge,
+                        hasFullMeasurementAge: parsed.hasFullMeasurementAge,
                         battery: parsed.battery,
                         hasIdentity: parsed.hasIdentity)
         }
     }
 
     // Manufacturer payload. Bytes 0..11 are the legacy layout; 12..18 are the
-    // mesh header added in firmware M6:
+    // mesh header added in firmware M6; 19..22 are the full measurement age:
     //   [0..1] 0xFFFF, [2..5] "BAND", [6] state, [7] BPM, [8] beat age,
     //   [9] counter, [10] battery %, [11] identity present,
-    //   [12..14] originator id, [15] boot id, [16..17] seq, [18] hops.
+    //   [12..14] originator id, [15] boot id, [16..17] seq, [18] hops,
+    //   [19..22] uint32 little-endian seconds since the last completed HR
+    //   measurement (UINT32_MAX = none yet). The one-byte age remains as a
+    //   backward-compatible 254-second cap.
     // Pre-mesh firmware (≤12 bytes) has no mesh header — derive the id from
     // the advertised name and treat it as hop 0 (direct).
     private struct ParsedAdv {
@@ -828,7 +842,8 @@ extension BLEScanner: CBCentralManagerDelegate {
         let advState: Int
         let isEmergency: Bool
         let bpm: Int
-        let beatAge: Int?
+        let measurementAge: Int?
+        let hasFullMeasurementAge: Bool
         let battery: Int?
         let hasIdentity: Bool
     }
@@ -840,10 +855,21 @@ extension BLEScanner: CBCentralManagerDelegate {
         else { return nil }
 
         let ageByte = data[8]
+        let measurementAge: Int? = {
+            if data.count >= 23 {
+                let raw = UInt32(data[19])
+                    | (UInt32(data[20]) << 8)
+                    | (UInt32(data[21]) << 16)
+                    | (UInt32(data[22]) << 24)
+                return raw == UInt32.max ? nil : Int(raw)
+            }
+            return ageByte == 0xFF ? nil : Int(ageByte)
+        }()
         let battery: Int? = {
             guard data.count >= 11 else { return nil }
             let raw = data[10]
-            return raw == 0xFF ? nil : Int(raw)
+            guard raw <= 100 else { return nil } // includes 0xFF unknown + malformed values
+            return Int(raw)
         }()
         let hasIdentity: Bool = data.count >= 12 && data[11] != 0
 
@@ -867,7 +893,8 @@ extension BLEScanner: CBCentralManagerDelegate {
             advState: Int(data[6]),
             isEmergency: data[6] == 0x01,
             bpm: Int(data[7]),
-            beatAge: ageByte == 0xFF ? nil : Int(ageByte),
+            measurementAge: measurementAge,
+            hasFullMeasurementAge: data.count >= 23,
             battery: battery,
             hasIdentity: hasIdentity
         )

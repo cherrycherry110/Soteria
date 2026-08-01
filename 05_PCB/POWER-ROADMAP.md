@@ -27,9 +27,12 @@ polling plus +8 dBm advertising at 100 ms.
    structural win.
 2. **CPU light-sleep in ACTIVE** — drive HR off the MAX30102 **INT pin** (FIFO-almost-full)
    instead of 50 Hz polling, allowing the nRF52 to return to tickless idle between interrupts.
-3. **Burst HR** — ~5 s every 5 min; adds ~0.5 mA *iff* the CPU sleeps between bursts (otherwise
-   you stay at ~22 mA). Mind the beat-age byte: 5-minute gaps must read as normal, not as the
-   `0xFF` no-beat case. On GATT connect, switch to continuous HR.
+3. **Duty-cycled HR — implemented in source, measurement pending.** Codebase item 7 superseded the
+   older five-minute target: ACTIVE now opens an immediate bounded window and then one every 60 s,
+   stopping after the first valid BPM or 10 s and asserting MAX30102 SHDN between windows. The
+   legacy age byte caps at 254 s, while packet bytes 19–22 continuously carry full uint32 seconds
+   since the last completed measurement. This is a source/build result, not a measured current
+   saving; GATT-triggered continuous HR remains unimplemented.
 4. **Cheap burst trims** — drop RED (`MODE 0x02`, IR-only), lower the sample rate to 25–50 Hz.
 5. **LED on-demand, not steady.** (Rev A has no LEDs at all — the piezo replaces them.)
 6. **Adv interval / TX power per sub-state** — TX power directly buys range, a real tradeoff.
@@ -56,13 +59,38 @@ regulator.
 
 ## Battery percentage
 
-Currently a per-boot random 20–100 placeholder at adv offset 10.
+The AYWHP prototype firmware now reads a **MAX17048** I²C fuel gauge at `0x36` on the
+MAX30102 bus (`P0.17` SDA / `P0.20` SCL). It samples once per minute, validates the cell
+voltage and SOC, and publishes the rounded 0–100 percentage at advertising offset 10.
+On-demand `?` status also exposes two-decimal/raw-register SOC, cached-sample age, and failed-poll
+count so bench captures cannot silently present an old sample as current.
+Missing, stale, or implausible readings publish `0xFF` (unknown). The optional probe starts only
+after BLE is live. A vendored `TwoWire` implementation gives MAX17048 and MAX30102 calls finite
+5 ms TWIM-event deadlines; a potentially suspended controller is RESUMEd before bounded STOP,
+then timeout recovery disables/reinitializes TWIM and tries
+a bounded nine-clock bus clear. Pre-START line-low detection gets one such attempt per continuous
+fault episode. A hard electrical short can still take both shared-bus sensors
+offline, so before-START and mid-transfer fault injection remain required. The firmware deliberately
+does not RESET or QuickStart the gauge during boot.
 
-- **Prototype path:** nRF52840 SAADC + 2:1 divider **gated by a P-MOSFET**; read infrequently
-  **during the idle beacon** (never during a TX or HR burst) to avoid load sag; map voltage → %
-  via a LiPo-curve lookup, not linearly.
-- **Final:** **MAX17048** I²C fuel gauge (~3 µA) on the MAX30102's bus. (Rev A takes this path
-  directly and skips the SAADC-divider step.)
+**Prototype USB-C plateau diagnosis (2026-07-31):** no firmware or iOS path caps the value at
+96%. The gauge first stopped acknowledging at `0x36` while the MAX30102's shared I²C path remained
+healthy, identifying a gauge branch/power connection problem rather than a controller-wide bus
+fault. After the prototype connections were reseated, raw SOC moved from `73.56%` to `99.24%` in
+one minute while cell voltage stayed effectively unchanged (`4.178 V` to `4.177 V`). That jump is a
+gauge connection/reset/model-estimate discontinuity, not physical charging. With USB-C still
+connected, eight subsequent one-minute samples held `4.178–4.183 V`; raw SOC settled from
+`99.39%` to `99.24%`; the honest rounded advertisement remained `99%`, and the Soteria app
+showed the same `99%`. This disproves a fixed 96% end-to-end reported-value ceiling and identifies the
+observed plateau as a transient MAX17048 estimate/connection state. This development prototype
+exposes no usable charger-state signal or indicator, so the run does not independently identify its
+exact taper/termination state. Do not clamp the UI to 100%, change RCOMP, or invoke QuickStart to
+hide it. Secure the prototype gauge/power connection; Rev A's routed `/CHG` status adds the
+firmware-visible charger-state cross-check that this development board lacks. (`state=STANDBY` in
+serial status is the band's operating state, not charger state.)
+
+Rev A uses the same MAX17048 path directly; the earlier gated SAADC-divider prototype plan is
+superseded.
 
 Either way the change is local to `mfr_data[10]` — no BLE contract change.
 

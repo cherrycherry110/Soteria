@@ -43,9 +43,8 @@ struct ContentView: View {
     @State private var viewMode: ViewMode = .list
     @State private var expandedBands: Set<String> = []
     @State private var sortOption: BandSortOption = .pulse
-    // SOS radiate phase (BETA 1.1): set when a completed 3 s hold on the SOS
-    // dome actually commanded at least one band; drives the ring-cascade
-    // background animation for 15 s, then auto-clears.
+    // SOS radiate phase (BETA 1.1): a completed 3 s hold sends the wake burst
+    // and starts the ring cascade immediately.
     @State private var sosRadiateStart: Date?
     @State private var sosRadiateTask: Task<Void, Never>?
     // SOS hold in progress (BETA 1.2): how many countdown "Band Ladder"
@@ -282,8 +281,10 @@ struct ContentView: View {
                                 }
                             }
                         } label: {
-                            Image(systemName: "arrow.clockwise")
-                                .foregroundStyle(.primary)
+                            SoteriaToolbarIconLabel {
+                                Image(systemName: "arrow.clockwise")
+                                    .foregroundStyle(.primary)
+                            }
                         }
                         .menuOrder(.fixed)
                         .tint(.primary)
@@ -310,11 +311,13 @@ struct ContentView: View {
                             }
                             .disabled(!survey.debugLog.hasData)
                         } label: {
-                            if isExporting {
-                                ProgressView()
-                            } else {
-                                Image(systemName: "square.and.arrow.up")
-                                    .foregroundStyle(.primary)
+                            SoteriaToolbarIconLabel {
+                                if isExporting {
+                                    ProgressView()
+                                } else {
+                                    Image(systemName: "square.and.arrow.up")
+                                        .foregroundStyle(.primary)
+                                }
                             }
                         }
                         .tint(.primary)
@@ -385,9 +388,9 @@ struct ContentView: View {
                 .accessibilityLabel(viewMode == .list ? "Show localization map" : "Show band list")
                 .padding(.trailing, 16)
                 .padding(.bottom, 12)
-                // Trails the dome by 250 ms so the two bottom controls arrive
-                // as a sequence, not one block (v1.14 user request).
-                .depthBottomEntrance(delay: 1.13)
+                // Leads the dome by 300 ms so the map control flies in first
+                // when switching to Find mode (Codebase improvement 8).
+                .depthBottomEntrance(delay: 0.58)
                 .transition(.scale.combined(with: .opacity))
                 .zIndex(10)
             }
@@ -454,14 +457,13 @@ struct ContentView: View {
         .transition(.move(edge: .bottom).combined(with: .opacity))
     }
 
-    /// A completed 3 s hold on the SOS dome. Sends the wake burst and, when
-    /// at least one band could be commanded, starts the 15 s ring-cascade
-    /// radiate phase. Returns false when nothing was commandable
-    /// (restored/mesh-only bands have no direct peripheral) so the dome can
-    /// SAY so instead of pretending the SOS went out.
+    /// A completed 3 s hold on the SOS dome. Enqueue the real GATT wake and
+    /// start the 15 s ring cascade immediately. Returns false before showing
+    /// the cascade when no direct band is currently commandable.
     private func activateSOS() -> Bool {
-        let sent = scanner.wakeAll()
-        guard sent > 0 else { return false }
+        let commanded = scanner.wakeAll()
+        guard commanded > 0 else { return false }
+
         sosRadiateStart = Date()
         sosRadiateTask?.cancel()
         sosRadiateTask = Task { @MainActor in

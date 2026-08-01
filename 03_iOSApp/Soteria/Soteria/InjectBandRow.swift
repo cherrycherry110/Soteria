@@ -309,7 +309,7 @@ struct InjectBandRow: View, Equatable {
             // SOS lockout. The wearer's identity must not change while a
             // rescue is in progress — both the firmware (id_access_cb returns
             // WRITE_NOT_PERMITTED in ACTIVE) and this UI enforce that. No
-            // identity form. RST is the one allowed action and requires the
+            // identity form. RESET is the one allowed action and requires the
             // second confirmation owned by InjectModeView.
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
@@ -324,7 +324,7 @@ struct InjectBandRow: View, Equatable {
                         if case .resettingSOS = injectionStatus {
                             ProgressView().controlSize(.small)
                         }
-                        Text("RST")
+                        Text("RESET")
                             .fontWeight(.bold)
                     }
                     .frame(maxWidth: .infinity)
@@ -524,6 +524,14 @@ struct InjectBandRow: View, Equatable {
                 Text("\(pct)%")
                     .foregroundStyle(batteryTextColor)
             }
+        } else {
+            HStack(spacing: 2) {
+                Image(systemName: "battery.0percent")
+                Image(systemName: "exclamationmark.triangle.fill")
+            }
+            .foregroundStyle(batteryUnavailableColor)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Battery gauge unavailable")
         }
     }
 
@@ -544,6 +552,11 @@ struct InjectBandRow: View, Equatable {
         if pct > 50 { return .green }
         if pct >= 20 { return .yellow }
         return .red
+    }
+
+    private var batteryUnavailableColor: Color {
+        if !band.isReachable || band.isLost { return SoteriaDesign.unavailable }
+        return SoteriaDesign.emergency
     }
 
     private var batteryTextColor: Color {

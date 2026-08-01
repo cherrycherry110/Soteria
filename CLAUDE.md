@@ -90,7 +90,7 @@ Three states, broadcast in the manufacturer-data state byte:
 | State    | byte | Adv interval | LED         | HR sensor | Identity write |
 |----------|------|--------------|-------------|-----------|----------------|
 | STANDBY  | 0x00 | 3000–3200 ms | off         | shutdown  | accepted |
-| ACTIVE   | 0x01 | 100–150 ms   | steady dim  | running   | **refused** (SOS lockout) |
+| ACTIVE   | 0x01 | 100–150 ms   | steady dim  | ≤10 s measurement window every 60 s; shutdown between windows | **refused** (SOS lockout) |
 | INJECT   | 0x02 | 100–150 ms   | fast strobe | shutdown  | accepted |
 
 TX power is the nRF52840 maximum, +8 dBm, in **every** state.
@@ -136,15 +136,15 @@ leaves INJECT visible for retry) and, from INJECT, drop to STANDBY.
 | Cmd           | Code | Effect |
 |---------------|------|--------|
 | `CMD_WAKE`    | 0x01 | → ACTIVE |
-| `CMD_BLINK`   | 0x02 | 10 s LED find-me pulse; allowed in any state |
-| `CMD_STANDBY` | 0x03 | → STANDBY and clear the persisted SOS latch (Inject mode's confirmed `RST`) |
+| `CMD_BLINK`   | 0x02 | 10 s feedback sequence: 50 ms ON / 150 ms OFF bursts, beginning immediately; allowed in any state |
+| `CMD_STANDBY` | 0x03 | → STANDBY and clear the persisted SOS latch (Inject mode's confirmed `RESET`) |
 | `CMD_INJECT`  | 0x04 | → INJECT (ignored in ACTIVE — SOS lockout) |
 
 ### Advertising packet
 
-Primary advert = flags + **19 bytes** manufacturer data. Scan response = name `SOTE-AABBCC` +
-128-bit service UUID, exactly filling the 31-byte legacy budget; the UUID is both scanners' scan
-filter, so it must stay there.
+Primary advert = flags + **23 bytes** manufacturer data (28/31 legacy-advert bytes used). Scan
+response = name `SOTE-AABBCC` + 128-bit service UUID, exactly filling its 31-byte legacy budget;
+the UUID is both scanners' scan filter, so it must stay there.
 
 | Offset | Meaning |
 |--------|---------|
@@ -152,19 +152,22 @@ filter, so it must stay there.
 | 2–5  | Magic `"BAND"` — iOS filters on this |
 | 6    | State (0x00 STANDBY / 0x01 ACTIVE / 0x02 INJECT) |
 | 7    | BPM: 0 = waiting/stale, 1–254 = reading, **0xFF = sensor malfunction** |
-| 8    | Beat age in seconds since last detected heartbeat (cap 254; 0xFF = none yet) |
+| 8    | Legacy measurement age in seconds since the last completed HR reading (cap 254; 0xFF = none yet) |
 | 9    | uint8 counter — bumped each tick, proves liveness |
-| 10   | Battery % 0–100 (0xFF = unknown). **Placeholder: randomized 20–100 per boot** — ADC not wired |
+| 10   | Battery % 0–100 from MAX17048 (`0xFF` = unavailable/stale/invalid); values 101–254 are malformed and rejected by both app scanners |
 | 11   | Identity present: 0 = store empty (Open), 1 = injected |
 | 12–14 | Mesh: originator ID (== name suffix `AABBCC`) |
 | 15   | Mesh: boot ID (random per power-cycle) |
 | 16–17 | Mesh: sequence (uint16 LE, bumped per fresh life packet, 1 Hz) |
 | 18   | Mesh: hops (0 = originator) |
+| 19–22 | Full measurement age: uint32 little-endian seconds since the last completed HR reading (`0xFFFFFFFF` = none yet; valid age saturates at `0xFFFFFFFE`, about 136 years, rather than wrapping recent) |
 
-Bytes 0–11 are the legacy 12-byte layout; both app parsers keep a name-derived hop-0 fallback for
-old 12-byte firmware. CoreBluetooth delivers manufacturer data **including** the company ID, so app
-parsers use these offsets unchanged; bleak strips it (it keys the dict by it), so the sniffers'
-offsets are 2 less. All "live" bytes are read passively — no GATT connection needed.
+Bytes 0–11 are the legacy 12-byte layout and bytes 12–18 are the pre-long-age mesh layout. Both app
+parsers retain the name-derived hop-0 fallback for 12-byte firmware and accept 19-byte mesh packets;
+only 23-byte packets can reconstruct an hours/days-old age after app launch. CoreBluetooth delivers
+manufacturer data **including** the company ID, so app parsers use these offsets unchanged; bleak
+strips it (it keys the dict by it), so the sniffers' offsets are 2 less. All "live" bytes are read
+passively — no GATT connection needed.
 
 > **Naming note (Soteria rebrand):** the advertised *name* is `SOTE-AABBCC` (was `BAND-`), but the
 > manufacturer **magic stays `"BAND"`** (sub-tags `"BNDI"`/`"BNDN"`) — internal on-wire signatures,
@@ -187,27 +190,79 @@ relay payloads under a GATT session. STANDBY keeps the last payload advertising 
 wake-sniffs. **Do not add a second task that stops/restarts advertising** — earlier races caused
 phantom unreachable bands.
 
+### MAX17048 and shared-I²C fault containment
+
+The optional MAX17048 at `0x36` is first queried only after persisted state and BLE advertising are
+live. Firmware publishes rounded `0...100` SOC at offset 10, retries failed/implausible samples at
+5 s, polls valid samples at 60 s, and publishes `0xFF` after three consecutive failures. It never
+issues RESET or QuickStart.
+
+Known SOC in the app's empty-battery range (`0...12%`) starts a non-blocking burst of three
+100 ms feedback pulses immediately and every ten minutes thereafter. `BAND_ACTIVE` (SOS) suppresses
+and preempts the autonomous warning; explicit Find Me and serial bench-test feedback have priority.
+Unknown/stale SOC is silent, and recovery above 12% rearms a future low transition. Timing and
+`millis()` rollover logic live in `HRM-LowBatteryWarning.h` and are directly host-tested. Serial
+`t` requests one self-expiring 200 ms bench pulse and status reports the compiled feedback mode,
+pin, output state, and test-window state so physical tests can verify the actuator returns OFF.
+
+The default development build renders feedback on the onboard LED. The `band_nrf52_piezo`
+PlatformIO environment defines `BAND_PIEZO_PIN`; `BOARD_SOTERIA_A` selects the same path for Rev A.
+Both drive a compile-time-selected, 50%-duty passive piezo, with BUZZ P0.13 mapped to Feather
+Arduino D25. The reproducible baseline remains 4 kHz; `band_nrf52_piezo_1250_eval` is a 1.25 kHz
+research build, not a production choice. The lower-frequency candidate must not replace 4 kHz until
+installed SPL, masking, localization, obstruction, current, and hearing-safety tests pass; see
+`HRM-LOCATOR-ACOUSTIC-EVIDENCE.md`. The GPIO is only the 3.3 V logic-reference gate drive. Rev-A
+load-power direction is switched `VSYS` →
+piezo → N-FET drain/source → GND; `VSYS` is not the regulated logic rail, and the piezo load must
+never be driven directly from the GPIO.
+
+The breadboard-only `band_nrf52_active_buzzer` environment instead defines
+`BAND_ACTIVE_BUZZER_PIN=30`; the pinned Feather variant maps D30 to exposed AYWHP pad `022` /
+nRF P0.22. It drives the external low-side MOSFET gate with DC ON/OFF for the polarized 3 V active
+electromagnetic buzzer—never audio PWM—and preloads the gate LOW before selecting output mode.
+Buzzer load power flows regulated 3.3 V → buzzer → N-FET drain/source → GND; the GPIO is logic only.
+
+`HRM-Wire-timeout.cpp` vendors the pinned Adafruit nRF52 core 1.7.0 `TwoWire` implementation so
+**both MAX17048 and MAX30102** transactions use finite 5 ms TWIM-event deadlines. A terminal error
+discovered after SUSPENDED issues RESUME before bounded STOP; timeout recovery uses the same
+state-valid task order before disabling/reinitializing TWIM and attempting a bounded nine-clock bus clear.
+pre-START line-low detection gets one bounded clear attempt per continuous fault episode. A
+hard electrical short can still make both shared-bus sensors unavailable, but it must not create an
+unbounded Wire wait. Host/source/build coverage exists; physical SDA/SCL fault injection before
+START and during a live transfer remains a release gate.
+
 ### MAX30102 semantics
 
-Sensor runs only in ACTIVE. On ACTIVE entry: PART_ID probe + register-level configure (SpO2 100 Hz
-/ 18-bit, RED + IR current); re-runs whenever `hr_present` clears, so it is **hot-pluggable**
-(replug → readings within ~1 s). A missing or failed sensor latches BPM to `0xFF`. Reserved BPM
-byte values: `0x00` waiting / no reading right now, `0x01..0xFE` real reading, `0xFF` malfunction
-(latched by firmware).
+Sensor is eligible only in ACTIVE. ACTIVE opens one bounded measurement window immediately and then
+every 60 s (start-to-start); the window ends after the first valid BPM or 10 s, and MAX30102 SHDN
+stays asserted between windows. Each window uses the existing register-level SpO2 100 Hz / 18-bit
+RED+IR configuration. A missing module is probed only inside those windows, so absence cannot create
+a permanent 1 Hz I²C wake-up; replugging heals on a later window. A missing or repeatedly failed
+sensor latches BPM to `0xFF`. Reserved BPM byte values: `0x00` waiting / no reading right now,
+`0x01..0xFE` last completed reading, `0xFF` malfunction.
 
-Pulse detection: EMA DC baseline (~640 ms), peak detection with half-peak hysteresis, intervals
-300–2000 ms (30–200 BPM), median-of-5. The beat-age byte survives finger-off glitches; it resets
-only on `hr_wake()` / `hr_sleep()`.
+Pulse detection remains SparkFun PBA plus 300–2000 ms interval plausibility and median-of-5. A
+separate rollover-safe `HeartMeasurementClock` starts only when a valid BPM is completed, advances
+while the optical sensor rests, and resets when ACTIVE ends. Offset 8 is its legacy capped view;
+offsets 19–22 carry the full age every own/relayed life packet. The app anchors BPM freshness and
+the visible seconds/minutes/hours/days timer to this age; losing radio contact does not freeze the
+local timer.
 
 ## Tests (project-wide)
 
-**Almost no automated tests.** The ONE exception (2026-07-27): `TestVectors/` holds shared golden
-packets for the advertising contract plus a dependency-free harness —
-`python3 TestVectors/test_contract_vectors.py` — regression-testing a reference parser (the offset
-table above as code) and the Mac-side sniffers' `decode`/`classify`. **Run it after any change to
-packet layouts, the sniffers, or the vectors; wire-contract changes must update the vectors in the
-same change.** The Swift parsers and firmware builders are NOT yet executed against the vectors
-(inspection only) — there is no XCTest target and no firmware test suite yet.
+**Automated coverage is still narrow.** `TestVectors/` holds shared golden packets for the
+advertising contract plus a dependency-free harness — `python3
+TestVectors/test_contract_vectors.py` — regression-testing a reference parser (the offset table
+above as code), the Mac-side sniffers' `decode`/`classify`, targeted source guards for both Swift
+battery/HR consumers, SOS animation ordering, firmware advert/state integration, low-battery
+feedback, and bounded nRF52 Wire waits. Eight strict C++11 host tests (commands in
+`TestVectors/README.md`) execute MAX17048 decoding, heart-sensor health, the 60 s measurement
+scheduler, the full measurement-age clock, low-battery and Find Me/Test Tone windows, plus
+rollover-safe TWIM terminal/recovery policy. Run the harness and corresponding host test after
+related changes; run all eight before a firmware release. Wire-contract changes must update the
+vectors in the same change. The target standalone result is **15/15 groups (10 vectors)** plus all
+eight C++ `PASS` lines. These guards do not replace XCTest, and there is still no XCTest target or
+full PlatformIO-native firmware suite.
 
 Everything else is verified **on real hardware**: flash, drive from the serial monitor (nRF52 keys
 `w`/`s`/`b`/`i`/`o`/`?`) or the phone, watch logs. Future firmware unit tests would live in a
@@ -220,7 +275,10 @@ Functionally complete through M7; measured low-power work remains. **Toolchain:*
 
 ```bash
 cd 01_Band_nRF52
-~/.platformio/penv/bin/pio run -e band_nrf52              # build
+~/.platformio/penv/bin/pio run -e band_nrf52              # build (development LED)
+~/.platformio/penv/bin/pio run -e band_nrf52_piezo        # build D25/P0.13 passive-piezo path
+~/.platformio/penv/bin/pio run -e band_nrf52_piezo_1250_eval # research comparison only
+~/.platformio/penv/bin/pio run -e band_nrf52_active_buzzer # AYWHP D30/P0.22 switched-DC path
 ~/.platformio/penv/bin/pio run -e band_nrf52 -t upload    # flash (serial DFU)
 ~/.platformio/penv/bin/pio device monitor -e band_nrf52   # serial @115200
 ```
@@ -228,14 +286,17 @@ cd 01_Band_nRF52
 **Dev board:** AYWHP "Pro Micro nRF52840" (nice!nano-class clone, Adafruit UF2 bootloader), built
 as `board = adafruit_feather_nrf52840` (same BSP/bootloader/S140; only the pin map differs).
 Upload via adafruit-nrfutil serial DFU — 1200 bps touch-reset; if it fails, double-tap RESET.
-Enumerates as `/dev/cu.usbmodem*` (`nice!nano`, VID 239A); the glob is ambiguous with a second
-usbmodem device attached — plug in one at a time, or pass `--upload-port`.
+The application enumerates as Adafruit `239A:8029`; the AYWHP/nice!nano bootloader re-enumerates as
+`239A:00B3` while retaining USB serial `4F1E7794B18143A0`. Do not wait only for Adafruit
+`002A/802A` bootloader PIDs. On macOS the port is `/dev/cu.usbmodem*`; the glob is ambiguous with
+a second usbmodem device attached — plug in one at a time, or pass `--upload-port`.
 
 **Board-specific gotchas (hard-won):**
 
 - **Onboard blue LED = nRF P0.15 = Arduino pin 24** in the Feather map; `LED_BUILTIN` (D3 = P1.15)
-  has **no** LED here. It is **active-HIGH** (opposite the nice!nano reference). The red LED is a
-  hardware charge indicator, not GPIO.
+  has **no** LED here. It is **active-HIGH** (opposite the nice!nano reference). Do not infer charger
+  state from an LED: seller revisions differ, and the current Soteria prototype has no observable
+  charge-indicator light.
 - **MAX30102 I²C: SDA = P0.17 (pad "017"), SCL = P0.20 (pad "020")** via `-D HR_SDA_PIN=29
   -D HR_SCL_PIN=28` in `platformio.ini` (the Feather default SDA P0.12 isn't broken out here, plus
   a pull-down/bootloader quirk on some clones). Those flags take **Feather-map Arduino numbers,
@@ -250,7 +311,8 @@ usbmodem device attached — plug in one at a time, or pass `--upload-port`.
 **Milestone status:**
 
 - **M1/M2 done** — beacon; GATT + 3 chars + `CMD_*` + state machine + 10-min INJECT timeout.
-- **M3 done** — MAX30102 support (Arduino `Wire`, ~50 Hz FIFO-drain gate in `loop()`, no task).
+- **M3 done** — MAX30102 support (shared bounded `TwoWire` override, ~50 Hz FIFO-drain gate in
+  `loop()`, no task).
   Beat detection: **SparkFun MAX3010x PBA** (`heartRate.h` via `lib_deps`; our
   register driver stays, the MAX30105 class is unused) plus our interval window and median-of-5.
   Samples are fed as `ir >> 2` — the PBA DC estimator computes `(x << 15)` in 32-bit and overflows
@@ -299,7 +361,7 @@ form on an SOS-locked band. It categorizes only from a band's own hop-0 adverts.
   loops or storms. Pre-mesh 12-byte firmware still carries the state byte and can wake a current
   sniffer, but without the mesh header its vitals can't be relayed. Trigger: the phone's SOS
   (`CMD_WAKE` over GATT to direct bands) or serial `w`. No broadcast stand-down — Inject mode
-  resets bands individually (confirmed `RST`; the reset band persists the wake-flood inhibit).
+  resets bands individually (confirmed `RESET`; the reset band persists the wake-flood inhibit).
   STANDBY bands only sniff, never relay, so phones see them only directly.
 - **Vitals relay (ACTIVE only):** full-duty scan (100/50 ms, passive, −95 dBm RSSI floor); floods
   every other **ACTIVE** band's life packet. Drops its own; drops non-ACTIVE packets (keeping
@@ -340,9 +402,10 @@ form on an SOS-locked band. It categorizes only from a band's own hop-0 adverts.
   ping a band you can't reach directly (identity does arrive via BNDI).
 
 **Bluefruit notes:** short writes (≤MTU) hit the write-**authorize** callback (we send the reply);
-long writes are buffered into the regular write callback. The advert republishes only on
-state/id-present change — the SoftDevice keeps advertising the last payload, and liveness flows via
-the GATT counter notify.
+long writes are buffered into the regular write callback. Static STANDBY/INJECT advertising is
+republished for state/id-present or integer battery changes; battery-only refreshes deliberately
+bypass full state reapplication so they cannot reset the INJECT timeout. ACTIVE's scheduler already
+rotates the live manufacturer data. Liveness also flows via the GATT counter notify.
 
 ## iOS app (one app, Find + Inject modes since v6.0)
 
@@ -478,7 +541,8 @@ never retry.
   Since v1.6 the reachable list splits into two collapsible sections, both expanded by default:
   **SOS** on top (red, text-only header) then **STBY** (blue). INJECT-state bands deliberately live
   in the STBY list with the row badge reading `INJECT` (renamed from `SETUP` in v1.6 to match
-  Inject mode). Unreachable bands stay in a collapsed section with last-broadcast BPM frozen. Left
+  Inject mode). Unreachable bands stay in a collapsed section with last-broadcast BPM frozen while
+  the elapsed-since-last-HR-measurement timer continues locally. Left
   column: signal icon + `N/10` for direct bands, mesh icon + `via N` for relayed. The
   RSSI→`N/10`→colour mapping lives in the shared `SignalScale` enum (`SignalScale.swift`) — change it
   there only.
@@ -692,7 +756,7 @@ v4.0→v4.5 tuning history is not retold here — per-log field-test analysis li
   ContentView).
 - Buttons by state: **STANDBY** → "Start Injection" (`CMD_INJECT`). **INJECT** → "Cancel"
   (`CMD_STANDBY`) + "Inject" (writes identity); if `hasIdentity`, also destructive "Clear injected
-  data" (empty write). **ACTIVE** → no form; locked label + destructive **RST** behind a second
+  data" (empty write). **ACTIVE** → no form; locked label + destructive **RESET** behind a second
   confirmation (`CMD_STANDBY`; clears the SOS latch, inhibits the wake flood).
 - Categories (order and defaults reworked v1.4 by user request): **Open** (reachable non-ACTIVE, no
   identity) sits on TOP and is the only section expanded by default, since injecting is this page's

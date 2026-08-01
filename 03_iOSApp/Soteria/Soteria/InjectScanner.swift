@@ -21,7 +21,7 @@
 //                     connection takes seconds to establish.
 //    INJECT  (0x02) — radio hot for setup. Fast adv, LED strobe, no HR sensor.
 //                     The band auto-returns to STANDBY after a successful
-//                     write, or after a 5 min idle timeout.
+//                     write, or after a 10 min idle timeout.
 //    ACTIVE  (0x01) — full rescue mode (SOS). Identity writes are REFUSED
 //                     (SOS lockout): the wearer's data must not change
 //                     underneath a rescue. The UI hides the form here but
@@ -317,8 +317,9 @@ final class InjectScanner: NSObject, ObservableObject {
     }
 
     /// Locate-this-band ping: writes CMD_BLINK to the command characteristic.
-    /// The band strobes its on-board LED for ~10 s in any state, so the user
-    /// can find a specific bracelet physically before deciding to inject.
+    /// The band starts ten seconds of short feedback-actuator bursts in any
+    /// state, so the user can find a specific bracelet physically before
+    /// deciding to inject.
     func ping(band: InjectBand) {
         guard let peripheral = peripheralsByID[band.id] else { return }
         enqueue(PendingOp(
@@ -375,7 +376,9 @@ final class InjectScanner: NSObject, ObservableObject {
         band.isReachable = true
         band.isLost = false
         band.lastSeen = now
-        if let battery { band.battery = battery }
+        // nil is meaningful: firmware publishes 0xFF after stale/failed gauge
+        // reads, so replace any previous percentage instead of retaining it.
+        band.battery = battery
 
         bandsByID[id] = band
 
@@ -743,7 +746,8 @@ extension InjectScanner: CBCentralManagerDelegate {
         let battery: Int? = {
             guard data.count >= 11 else { return nil }
             let raw = data[10]
-            return raw == 0xFF ? nil : Int(raw)
+            guard raw <= 100 else { return nil } // includes 0xFF unknown + malformed values
+            return Int(raw)
         }()
         // Pre-categorization firmware sends a 10/11-byte payload — treat the
         // missing byte as "no identity" so bands from an older build still

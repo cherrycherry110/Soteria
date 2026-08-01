@@ -235,6 +235,8 @@ struct BandRow: View {
                     Text(Self.formatDuration(elapsed))
                 }
                 .foregroundStyle(.secondary)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Last HR measurement \(Self.formatDuration(elapsed)) ago")
             }
         }
     }
@@ -328,11 +330,10 @@ struct BandRow: View {
         HStack(spacing: 3) {
             Image(systemName: "heart.fill")
                 .foregroundStyle(SoteriaDesign.emergency.opacity(band.isReachable ? 1.0 : 0.5))
-            // Unreachable rows freeze on whatever the band last actually
-            // broadcast — no live timer, no "—" decay. The reachable view
-            // keeps the existing dynamic behavior (decay after 10 s, beat-age
-            // badge, etc.) so a still-present-but-quiet sensor still surfaces
-            // its silence to the operator.
+            // The measurement-age clock never freezes: after radio contact is
+            // lost, the locally anchored timer keeps advancing from the last
+            // full age the band transmitted. Only BPM/reachability state is
+            // frozen at last contact.
             if band.isReachable {
                 liveHeart
             } else {
@@ -368,15 +369,24 @@ struct BandRow: View {
     private var frozenHeart: some View {
         switch band.lastReceivedBpm {
         case bandBpmMalfunction:
-            Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(SoteriaDesign.emergency)
-                .accessibilityLabel("Sensor malfunction at last contact")
+            HStack(spacing: 4) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(SoteriaDesign.emergency)
+                    .accessibilityLabel("Sensor malfunction at last contact")
+                beatAgeBadge
+            }
         case 1...254:
-            Text("\(band.lastReceivedBpm) BPM")
-                .foregroundStyle(.secondary)
+            HStack(spacing: 4) {
+                Text("\(band.lastReceivedBpm) BPM")
+                    .foregroundStyle(.secondary)
+                beatAgeBadge
+            }
         default:    // 0
-            Text("—")
-                .foregroundStyle(.secondary)
+            HStack(spacing: 4) {
+                Text("—")
+                    .foregroundStyle(.secondary)
+                beatAgeBadge
+            }
         }
     }
 
@@ -398,10 +408,9 @@ struct BandRow: View {
         }
     }
 
-    // NOTE: the band is currently broadcasting a hardcoded 54% test value
-    // while the ADC + voltage divider is not yet wired in. Once real readings
-    // are flowing, no change is needed here — the firmware will simply put a
-    // real percentage in the same byte.
+    // Offset 10 carries the MAX17048 state-of-charge percentage. The scanner
+    // maps the firmware's 0xFF unavailable sentinel to nil. Keep the battery
+    // affordance visible and pair it with a warning when the gauge is unknown.
     @ViewBuilder
     private var batteryLabel: some View {
         if let pct = band.battery {
@@ -411,6 +420,14 @@ struct BandRow: View {
                 Text("\(pct)%")
                     .foregroundStyle(batteryTextColor)
             }
+        } else {
+            HStack(spacing: 2) {
+                Image(systemName: "battery.0percent")
+                Image(systemName: "exclamationmark.triangle.fill")
+            }
+            .foregroundStyle(batteryUnavailableColor)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Battery gauge unavailable")
         }
     }
 
@@ -431,6 +448,11 @@ struct BandRow: View {
         if pct > 50 { return .green }
         if pct >= 20 { return .yellow }
         return .red
+    }
+
+    private var batteryUnavailableColor: Color {
+        if !band.isReachable || band.isLost { return SoteriaDesign.unavailable }
+        return SoteriaDesign.emergency
     }
 
     private var batteryTextColor: Color {

@@ -14,7 +14,7 @@
 //    STANDBY: form hidden behind a "Start Injection" wake action — STANDBY's
 //             slow adv interval would make a direct write painfully slow.
 //    INJECT:  form + Inject button enabled, Cancel button alongside.
-//    ACTIVE:  SOS lockout — no identity form. A confirmed RST action sends
+//    ACTIVE:  SOS lockout — no identity form. A confirmed RESET action sends
 //             CMD_STANDBY and clears the band's durable SOS latch.
 //
 //  After a successful write while in INJECT the band auto-returns to STANDBY;
@@ -118,8 +118,10 @@ struct InjectModeView: View {
                                 }
                             }
                         } label: {
-                            Image(systemName: "arrow.clockwise")
-                                .foregroundStyle(.primary)
+                            SoteriaToolbarIconLabel {
+                                Image(systemName: "arrow.clockwise")
+                                    .foregroundStyle(.primary)
+                            }
                         }
                         .menuOrder(.fixed)
                         .tint(.primary)

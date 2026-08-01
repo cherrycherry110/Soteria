@@ -57,7 +57,7 @@ enum InjectionStatus: Equatable {
     case idle
     case waking          // sent CMD_INJECT, waiting for the band's adv to flip
     case cancelling      // sent CMD_STANDBY
-    case resettingSOS    // confirmed RST; clears persistent ACTIVE on the band
+    case resettingSOS    // confirmed RESET; clears persistent ACTIVE on the band
     case sending         // sent identity write
     case success(at: Date)
     case failed(reason: String)

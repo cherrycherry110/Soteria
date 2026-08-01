@@ -20,6 +20,9 @@ def decode(m):
             orig = m[10:13].hex().upper()
             seq = m[14] | (m[15]<<8)
             out += f" orig={orig} boot={m[13]} seq={seq} hops={m[16]}"
+            if len(m) >= 21:
+                age = int.from_bytes(m[17:21], "little")
+                out += f" measurement_age={'none' if age == 0xFFFFFFFF else age}"
         else:
             out += " (legacy 12B)"
         return out

@@ -1,78 +1,121 @@
 {
   "_comment": [
-    "Shared golden packet vectors for the Soteria BLE advertising contract (magic BAND / BNDI / BNDN).",
+    "Shared golden packet vectors for the Soteria BLE advertising contract (magic BAND / BNDI / BNDN); current BAND packets carry full uint32 measurement age.",
     "on_air_hex is the FULL manufacturer-data payload INCLUDING the 2-byte company id 0xFFFF —",
     "the view the nRF52 firmware builds and CoreBluetooth (BLEScanner/InjectScanner) receives.",
     "bleak (the Mac sniffers in 01_Band_nRF52/tools/) sees the payload WITHOUT the company id:",
     "strip the first 2 bytes to get that view. Offsets follow the tables in CLAUDE.md; the byte",
     "layouts were verified against the firmware builders in 01_Band_nRF52/src/main.cpp",
-    "(mfr_data / ident_build_frag / nbr_build_pkt) on 2026-07-27.",
-    "Consumers: TestVectors/test_contract_vectors.py (runs today, covers the Python sniffers and a",
-    "reference parser); future pio-native firmware tests and an XCTest target should load this",
-    "same file. Any wire-contract change must update these vectors IN THE SAME CHANGE as the",
-    "firmware and both app scanners."
+    "(mfr_data / ident_build_frag / nbr_build_pkt) and the long-age extension on 2026-08-01.",
+    "Consumers: TestVectors/test_contract_vectors.py covers the reference parser and both sniffers;",
+    "future pio-native firmware tests and an XCTest target should load this same file.",
+    "Any wire-contract change must update these vectors IN THE SAME CHANGE as the firmware and both app scanners."
   ],
-  "contract_date": "2026-07-27",
+  "contract_date": "2026-08-01",
   "company_id": "ffff",
   "vectors": [
     {
       "name": "band_active_hop0_identity",
       "description": "ACTIVE life packet, hop 0 (own beacon), real BPM reading, identity injected.",
-      "on_air_hex": "ffff42414e440148032a5f01a1b2c37b341200",
+      "on_air_hex": "ffff42414e440148032a5f01a1b2c37b34120003000000",
       "expected": {
-        "kind": "BAND", "legacy": false,
-        "state": 1, "state_name": "ACTIVE",
-        "bpm": 72, "bpm_meaning": "reading",
-        "beat_age": 3, "beat_age_meaning": "seconds",
+        "kind": "BAND",
+        "legacy": false,
+        "state": 1,
+        "state_name": "ACTIVE",
+        "bpm": 72,
+        "bpm_meaning": "reading",
+        "beat_age": 3,
+        "beat_age_meaning": "seconds",
         "counter": 42,
-        "battery": 95, "battery_meaning": "percent",
+        "battery": 95,
+        "battery_meaning": "percent",
         "identity_present": true,
-        "orig": "A1B2C3", "boot": 123, "seq": 4660, "hops": 0
+        "orig": "A1B2C3",
+        "boot": 123,
+        "seq": 4660,
+        "hops": 0,
+        "extended_age": true,
+        "measurement_age": 3,
+        "measurement_age_meaning": "seconds"
       }
     },
     {
       "name": "band_active_relayed_hop2",
-      "description": "Same originator's next life packet arriving via two relays (hops=2).",
+      "description": "Pre-long-age 19-byte mesh life packet arriving via two relays; consumers fall back to the capped byte age.",
       "on_air_hex": "ffff42414e440147012b5f01a1b2c37b351202",
       "expected": {
-        "kind": "BAND", "legacy": false,
-        "state": 1, "state_name": "ACTIVE",
-        "bpm": 71, "bpm_meaning": "reading",
-        "beat_age": 1, "beat_age_meaning": "seconds",
+        "kind": "BAND",
+        "legacy": false,
+        "state": 1,
+        "state_name": "ACTIVE",
+        "bpm": 71,
+        "bpm_meaning": "reading",
+        "beat_age": 1,
+        "beat_age_meaning": "seconds",
         "counter": 43,
-        "battery": 95, "battery_meaning": "percent",
+        "battery": 95,
+        "battery_meaning": "percent",
         "identity_present": true,
-        "orig": "A1B2C3", "boot": 123, "seq": 4661, "hops": 2
+        "orig": "A1B2C3",
+        "boot": 123,
+        "seq": 4661,
+        "hops": 2,
+        "extended_age": false,
+        "measurement_age": 1,
+        "measurement_age_meaning": "seconds"
       }
     },
     {
       "name": "band_standby_open",
       "description": "STANDBY beacon fresh after boot: BPM waiting, no beat yet, battery unknown, no identity (Open).",
-      "on_air_hex": "ffff42414e440000ff07ff00d4e5f609010000",
+      "on_air_hex": "ffff42414e440000ff07ff00d4e5f609010000ffffffff",
       "expected": {
-        "kind": "BAND", "legacy": false,
-        "state": 0, "state_name": "STANDBY",
-        "bpm": 0, "bpm_meaning": "waiting",
-        "beat_age": 255, "beat_age_meaning": "none-yet",
+        "kind": "BAND",
+        "legacy": false,
+        "state": 0,
+        "state_name": "STANDBY",
+        "bpm": 0,
+        "bpm_meaning": "waiting",
+        "beat_age": 255,
+        "beat_age_meaning": "none-yet",
         "counter": 7,
-        "battery": 255, "battery_meaning": "unknown",
+        "battery": 255,
+        "battery_meaning": "unknown",
         "identity_present": false,
-        "orig": "D4E5F6", "boot": 9, "seq": 1, "hops": 0
+        "orig": "D4E5F6",
+        "boot": 9,
+        "seq": 1,
+        "hops": 0,
+        "extended_age": true,
+        "measurement_age": null,
+        "measurement_age_meaning": "none-yet"
       }
     },
     {
       "name": "band_inject",
       "description": "INJECT state during setup; HR sensor shut down (BPM waiting), identity already present.",
-      "on_air_hex": "ffff42414e440200ff0b4201d4e5f609020000",
+      "on_air_hex": "ffff42414e440200ff0b4201d4e5f609020000ffffffff",
       "expected": {
-        "kind": "BAND", "legacy": false,
-        "state": 2, "state_name": "INJECT",
-        "bpm": 0, "bpm_meaning": "waiting",
-        "beat_age": 255, "beat_age_meaning": "none-yet",
+        "kind": "BAND",
+        "legacy": false,
+        "state": 2,
+        "state_name": "INJECT",
+        "bpm": 0,
+        "bpm_meaning": "waiting",
+        "beat_age": 255,
+        "beat_age_meaning": "none-yet",
         "counter": 11,
-        "battery": 66, "battery_meaning": "percent",
+        "battery": 66,
+        "battery_meaning": "percent",
         "identity_present": true,
-        "orig": "D4E5F6", "boot": 9, "seq": 2, "hops": 0
+        "orig": "D4E5F6",
+        "boot": 9,
+        "seq": 2,
+        "hops": 0,
+        "extended_age": true,
+        "measurement_age": null,
+        "measurement_age_meaning": "none-yet"
       }
     },
     {
@@ -80,29 +123,51 @@
       "description": "Pre-mesh 12-byte payload (old firmware): no mesh header; consumers fall back to name-derived id at hop 0. Battery is the old hardcoded 54.",
       "on_air_hex": "ffff42414e44015a00633601",
       "expected": {
-        "kind": "BAND", "legacy": true,
-        "state": 1, "state_name": "ACTIVE",
-        "bpm": 90, "bpm_meaning": "reading",
-        "beat_age": 0, "beat_age_meaning": "seconds",
+        "kind": "BAND",
+        "legacy": true,
+        "state": 1,
+        "state_name": "ACTIVE",
+        "bpm": 90,
+        "bpm_meaning": "reading",
+        "beat_age": 0,
+        "beat_age_meaning": "seconds",
         "counter": 99,
-        "battery": 54, "battery_meaning": "percent",
+        "battery": 54,
+        "battery_meaning": "percent",
         "identity_present": true,
-        "orig": null, "boot": null, "seq": null, "hops": null
+        "orig": null,
+        "boot": null,
+        "seq": null,
+        "hops": null,
+        "extended_age": false,
+        "measurement_age": 0,
+        "measurement_age_meaning": "seconds"
       }
     },
     {
       "name": "band_sensor_malfunction_relayed",
-      "description": "Sensor malfunction latched (BPM 0xFF), beat age at the 254 cap, relayed once.",
-      "on_air_hex": "ffff42414e4401fffec81400a1b2c37bff0001",
+      "description": "Sensor malfunction latched after a prior HR measurement 2 h 5 s ago; legacy age is capped at 254 while the full uint32 age continues over one relay.",
+      "on_air_hex": "ffff42414e4401fffec81400a1b2c37bff0001251c0000",
       "expected": {
-        "kind": "BAND", "legacy": false,
-        "state": 1, "state_name": "ACTIVE",
-        "bpm": 255, "bpm_meaning": "malfunction",
-        "beat_age": 254, "beat_age_meaning": "seconds",
+        "kind": "BAND",
+        "legacy": false,
+        "state": 1,
+        "state_name": "ACTIVE",
+        "bpm": 255,
+        "bpm_meaning": "malfunction",
+        "beat_age": 254,
+        "beat_age_meaning": "seconds",
         "counter": 200,
-        "battery": 20, "battery_meaning": "percent",
+        "battery": 20,
+        "battery_meaning": "percent",
         "identity_present": false,
-        "orig": "A1B2C3", "boot": 123, "seq": 255, "hops": 1
+        "orig": "A1B2C3",
+        "boot": 123,
+        "seq": 255,
+        "hops": 1,
+        "extended_age": true,
+        "measurement_age": 7205,
+        "measurement_age_meaning": "seconds"
       }
     },
     {
@@ -111,8 +176,12 @@
       "on_air_hex": "ffff424e4449a1b2c37b0530004172746875722052656963687c",
       "expected": {
         "kind": "BNDI",
-        "orig": "A1B2C3", "boot": 123, "version": 5,
-        "total": 3, "index": 0, "hops": 0,
+        "orig": "A1B2C3",
+        "boot": 123,
+        "version": 5,
+        "total": 3,
+        "index": 0,
+        "hops": 0,
         "chunk_utf8": "Arthur Reich|"
       }
     },
@@ -122,8 +191,12 @@
       "on_air_hex": "ffff424e4449a1b2c37b0532013134",
       "expected": {
         "kind": "BNDI",
-        "orig": "A1B2C3", "boot": 123, "version": 5,
-        "total": 3, "index": 2, "hops": 1,
+        "orig": "A1B2C3",
+        "boot": 123,
+        "version": 5,
+        "total": 3,
+        "index": 2,
+        "hops": 1,
         "chunk_utf8": "14"
       }
     },
@@ -133,11 +206,24 @@
       "on_air_hex": "ffff424e444ed4e5f609110003a1b2c33e1122335744556678",
       "expected": {
         "kind": "BNDN",
-        "reporter": "D4E5F6", "boot": 9, "seq": 17, "hops": 0, "count": 3,
+        "reporter": "D4E5F6",
+        "boot": 9,
+        "seq": 17,
+        "hops": 0,
+        "count": 3,
         "entries": [
-          {"id": "A1B2C3", "rssi": -62},
-          {"id": "112233", "rssi": -87},
-          {"id": "445566", "rssi": -120}
+          {
+            "id": "A1B2C3",
+            "rssi": -62
+          },
+          {
+            "id": "112233",
+            "rssi": -87
+          },
+          {
+            "id": "445566",
+            "rssi": -120
+          }
         ]
       }
     },
@@ -147,9 +233,16 @@
       "on_air_hex": "ffff424e444ea1b2c37bfe0301d4e5f62d",
       "expected": {
         "kind": "BNDN",
-        "reporter": "A1B2C3", "boot": 123, "seq": 254, "hops": 3, "count": 1,
+        "reporter": "A1B2C3",
+        "boot": 123,
+        "seq": 254,
+        "hops": 3,
+        "count": 1,
         "entries": [
-          {"id": "D4E5F6", "rssi": -45}
+          {
+            "id": "D4E5F6",
+            "rssi": -45
+          }
         ]
       }
     }

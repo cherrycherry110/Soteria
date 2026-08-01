@@ -13,7 +13,11 @@ def classify(m):
     if magic == b'BAND':
         if len(m) >= 17:
             orig = m[10:13].hex().upper()
-            return ('BAND', orig, m[16], f"seq={m[14] | (m[15]<<8)} state={m[4]}")
+            detail = f"seq={m[14] | (m[15]<<8)} state={m[4]}"
+            if len(m) >= 21:
+                age = int.from_bytes(m[17:21], "little")
+                detail += f" measurement_age={'none' if age == 0xFFFFFFFF else age}"
+            return ('BAND', orig, m[16], detail)
         return ('BAND-legacy', '?', 0, '')
     if magic == b'BNDI':
         orig = m[4:7].hex().upper()

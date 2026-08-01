@@ -22,11 +22,12 @@
 //    M1  BLE beacon — name + mfr payload + service UUID.
 //    M2  GATT contract (3 chars) + STANDBY/ACTIVE/INJECT state machine +
 //        per-state adv interval/TX/LED + 5-min INJECT timeout.
-//    M3  MAX30102 heart-rate sensor — I²C @ 400 kHz, SpO2 mode 100 Hz/18-bit,
-//        FIFO drained from loop(). Beat detection = SparkFun MAX3010x "PBA"
+//    M3  MAX30102 heart-rate sensor — shared I²C @ 400 kHz, SpO2 mode
+//        100 Hz/18-bit, FIFO drained from loop(). Beat detection = SparkFun MAX3010x "PBA"
 //        (adaptive DC estimator + FIR low-pass + zero-crossing + amplitude
-//        gate) with our median-of-5 interval smoothing on top. ACTIVE-only
-//        (shut down otherwise), hot-pluggable, BPM byte 0xFF = malfunction.
+//        gate) with our median-of-5 interval smoothing on top. ACTIVE opens a
+//        bounded window once per minute and shuts the sensor down between
+//        readings; hot-pluggable, BPM byte 0xFF = malfunction.
 //    M4  identity persistence (InternalFS/LittleFS) + per-state gating —
 //        the Soteria Inject fully works (inject / clear / Open vs Injected).
 //    M6b IDENTITY OVER MESH — in ACTIVE, a band with a stored identity also
@@ -44,17 +45,18 @@
 //        link graph for reports and rough mesh-assisted survey placement.
 //
 //  MECHANISM DETAIL:
-//    - The mfr payload is 19 bytes. Bytes 0..11 are the legacy layout (so the
+//    - The mfr payload is 23 bytes. Bytes 0..11 are the legacy layout (so the
 //      iOS apps still parse vitals); bytes 12..18 are the mesh routing header:
 //        [12..14] originator id  (3 bytes — last 3 BLE-MAC bytes, == name suffix)
 //        [15]     boot id        (random per power-cycle; survives seq resets)
 //        [16..17] sequence no.   (uint16 LE — bumped per fresh life packet)
 //        [18]     hops           (0 = originator, +1 each relay)
+//        [19..22] full seconds since the last completed HR measurement (uint32 LE)
 //    - WAKE FLOOD: the wake spreads via the STATE byte itself — a STANDBY band
 //      whose wake-sniff hears any packet with state==ACTIVE promotes itself to
 //      ACTIVE. A woken band stays woken, so the flood can't loop or storm; no
 //      separate wake packet or dedup is needed. ACTIVE is persisted across
-//      reboot; Soteria Inject's confirmed RST sends CMD_STANDBY to clear it.
+//      reboot; Soteria Inject's confirmed RESET sends CMD_STANDBY to clear it.
 //    - VITALS RELAY (ACTIVE only): a band floods every other band's life packet
 //      onward — dropping its own (loop prevention), dropping already-seen
 //      (orig,boot,seq) via a dedup cache (dedup + loop prevention), dropping at
@@ -72,10 +74,10 @@
 //            topology victim('o') -> awake neighbour -> phone for the hop demo).
 //    To watch the flood: wake ONE band ('w' or the phone's SOS); nearby STANDBY
 //    boards should light up (ACTIVE LED) within ~2 s as the wake ripples out.
-//    Reset a band with the confirmed RST action in Soteria Inject.
+//    Reset a band with the confirmed RESET action in Soteria Inject.
 //
 //  NOT yet ported:
-//    M5  power: light sleep (the real standby-µA win), burst HR, duty tuning.
+//    M5  power: light sleep (the real standby-µA win) and measured duty tuning.
 //        Note the Adafruit core's FreeRTOS tickless idle already gates the CPU
 //        during delay() via sd_app_evt_wait(); the remaining M5 work is scan/
 //        adv duty tuning and bench measurement, not a new sleep mechanism.
@@ -88,6 +90,14 @@
 #include <bluefruit.h>
 #include <Adafruit_LittleFS.h>
 #include <InternalFileSystem.h>
+#include "HRM-FindMeWindow.h"
+#include "HRM-HeartMeasurementClock.h"
+#include "HRM-HeartMeasurementSchedule.h"
+#include "HRM-TestToneWindow.h"
+#include "HRM-heart-sensor-health.h"
+#include "HRM-LowBatteryWarning.h"
+#include "HRM-max17048.h"
+#include "HRM-twim-timeout.h"
 using namespace Adafruit_LittleFS_Namespace;
 
 // ---- Mesh logging ------------------------------------------------------------
@@ -125,70 +135,138 @@ using namespace Adafruit_LittleFS_Namespace;
 #define HLOGLN(s)   do {} while (0)
 #endif
 
-// ---- LED ---------------------------------------------------------------------
-// Pro Micro nRF52840 (nice!nano-class clone): onboard LED0 = nRF P0.15, which is
-// Arduino pin 24 in the Feather board map (labeled "SPI MISO"). LED_BUILTIN
-// (Arduino D3 = P1.15) has no LED on this board. This clone wires the LED
-// active-HIGH (HIGH = on), opposite the nice!nano reference.
-#define LED_PIN            24    // nRF P0.15 on this board
+// MAX17048 failures can also recur indefinitely. Keep autonomous gauge logs
+// out of production for the same USB-CDC backpressure reason; `?` status output
+// remains available on demand. Enable only for an actively drained bench log.
+#ifndef BATTERY_LOG
+#define BATTERY_LOG 0
+#endif
+#if BATTERY_LOG
+#define BLOGF(...)  Serial.printf(__VA_ARGS__)
+#define BLOGLN(s)   Serial.println(s)
+#else
+#define BLOGF(...)  do {} while (0)
+#define BLOGLN(s)   do {} while (0)
+#endif
+
+// ---- Feedback actuator -------------------------------------------------------
+// Development board: onboard LED0 = nRF P0.15, Arduino D24, active-HIGH.
+// Audible builds name the actuator mode separately from its framework pin.
+// BOARD_SOTERIA_A maps the Rev-A passive BUZZ net (P0.13) to D25. The AYWHP
+// active-buzzer prototype uses exposed pad 022 (P0.22), which maps to D30 under
+// the Feather nRF52840 variant. Both modes drive only a transistor gate; the
+// actuator has a separate load path.
+#if defined(BOARD_SOTERIA_A) && !defined(BAND_PIEZO_PIN)
+#define BAND_PIEZO_PIN 25
+#endif
+
+#if defined(BAND_PIEZO_PIN) && defined(BAND_ACTIVE_BUZZER_PIN)
+#error "Select exactly one audible feedback mode"
+#endif
+
+#define LED_PIN            24    // nRF P0.15 on the development board
 #define LED_DIM_LEVEL      10    // ACTIVE steady dim: ~4% on-intensity (of 255)
-#define LED_STROBE_HALF_MS 50    // INJECT strobe: 10 Hz (on 50 ms / off 50 ms)
-#define LED_BLINK_HALF_MS  150   // find-me pulse cadence
-#define LED_BLINK_MS       10000 // find-me pulse duration
+#define LED_STROBE_HALF_MS 50    // INJECT strobe/chirp: 10 Hz
 
-static int last_led = -1;
+#if defined(BAND_PIEZO_PIN)
+#define FEEDBACK_PIN BAND_PIEZO_PIN
+#define FEEDBACK_MODE "passive-piezo-pwm"
+#ifndef BAND_PIEZO_CARRIER_HZ
+#define BAND_PIEZO_CARRIER_HZ 4000
+#endif
+#if BAND_PIEZO_CARRIER_HZ < 500 || BAND_PIEZO_CARRIER_HZ > 20000
+#error "BAND_PIEZO_CARRIER_HZ must be within the nRF PWM evaluation range"
+#endif
+static constexpr uint32_t FEEDBACK_PWM_TOKEN = 0x50454542u;  // "BEEP"
+static constexpr uint32_t PIEZO_PWM_CLOCK_HZ = 16000000UL;
+static constexpr uint16_t PIEZO_PWM_TOP = PIEZO_PWM_CLOCK_HZ / BAND_PIEZO_CARRIER_HZ;
+static constexpr uint16_t PIEZO_PWM_HALF = PIEZO_PWM_TOP / 2;
+#elif defined(BAND_ACTIVE_BUZZER_PIN)
+#define FEEDBACK_PIN BAND_ACTIVE_BUZZER_PIN
+#define FEEDBACK_MODE "active-buzzer-dc"
+static constexpr uint32_t FEEDBACK_PWM_TOKEN = 0x5A554241u;  // "ABUZ"
+#else
+#define FEEDBACK_PIN LED_PIN
+#define FEEDBACK_MODE "development-led"
+static constexpr uint32_t FEEDBACK_PWM_TOKEN = 0x44454C53u;  // "SLED"
+#endif
 
-// Arduino's nRF52 analogWrite() deliberately keeps its PWM peripheral owned
-// and enabled after a write of 0. That is convenient for generic sketches but
-// wastes current here: STANDBY holds the status LED at 0 for almost the entire
-// life of the band. Own one PWM instance explicitly while a genuinely dim
-// level is needed, then disconnect/stop/release it at the steady 0/255
-// endpoints. Find-me and INJECT strobes are digital endpoints too, so they do
-// not keep a PWM clock running between flashes.
-static constexpr uint32_t LED_PWM_TOKEN = 0x44454C53u;  // "SLED"
-static HardwarePWM *led_pwm = nullptr;
+static int last_feedback = -1;
+static HardwarePWM *feedback_pwm = nullptr;
 
-static void led_release_pwm() {
-  if (led_pwm == nullptr) return;
-  led_pwm->removePin(LED_PIN);
-  led_pwm->stop();
-  (void)led_pwm->releaseOwnership(LED_PWM_TOKEN);
-  led_pwm = nullptr;
+static void feedback_release_pwm() {
+  if (feedback_pwm == nullptr) return;
+  feedback_pwm->removePin(FEEDBACK_PIN);
+  feedback_pwm->stop();
+  (void)feedback_pwm->releaseOwnership(FEEDBACK_PWM_TOKEN);
+  feedback_pwm = nullptr;
 }
 
-static bool led_acquire_pwm() {
-  if (led_pwm != nullptr) return true;
+static bool feedback_acquire_pwm() {
+  if (feedback_pwm != nullptr) return true;
   for (int i = 0; i < HWPWM_MODULE_NUM; ++i) {
     HardwarePWM *candidate = HwPWMx[i];
-    if (!candidate->takeOwnership(LED_PWM_TOKEN)) continue;
+    if (!candidate->takeOwnership(FEEDBACK_PWM_TOKEN)) continue;
+#if defined(BAND_PIEZO_PIN)
+    candidate->setClockDiv(PWM_PRESCALER_PRESCALER_DIV_1);
+    candidate->setMaxValue(PIEZO_PWM_TOP);
+#else
     candidate->setResolution(8);
-    if (!candidate->addPin(LED_PIN)) {
-      (void)candidate->releaseOwnership(LED_PWM_TOKEN);
+#endif
+    if (!candidate->addPin(FEEDBACK_PIN)) {
+      (void)candidate->releaseOwnership(FEEDBACK_PWM_TOKEN);
       continue;
     }
     candidate->begin();
-    led_pwm = candidate;
+    feedback_pwm = candidate;
     return true;
   }
   return false;
 }
 
-static void led_apply(int intensity) {
+static void feedback_apply(int intensity) {
   intensity = constrain(intensity, 0, 255);
-  if (intensity == last_led) return;
+#if defined(BAND_PIEZO_PIN)
+  // A passive piezo needs AC. Any non-zero logical intensity is therefore a
+  // configured 50%-duty tone rather than a DC level. The reproducible baseline
+  // remains 4 kHz; 1.25 kHz is evaluation-only until installed acoustic tests.
+  intensity = intensity == 0 ? 0 : 255;
+  if (intensity == last_feedback) return;
+  if (intensity == 0) {
+    feedback_release_pwm();
+    pinMode(FEEDBACK_PIN, OUTPUT);
+    digitalWrite(FEEDBACK_PIN, LOW);
+  } else if (feedback_acquire_pwm()) {
+    feedback_pwm->writePin(FEEDBACK_PIN, PIEZO_PWM_HALF);
+  } else {
+    // Silent is safer than holding a passive transducer at DC. The next on
+    // phase retries acquisition after this burst's off phase.
+    pinMode(FEEDBACK_PIN, OUTPUT);
+    digitalWrite(FEEDBACK_PIN, LOW);
+  }
+#elif defined(BAND_ACTIVE_BUZZER_PIN)
+  // The polarized active electromagnetic buzzer contains its oscillator. Its
+  // low-side MOSFET gate therefore needs bounded DC ON/OFF, never audio PWM.
+  intensity = intensity == 0 ? 0 : 255;
+  if (intensity == last_feedback) return;
+  pinMode(FEEDBACK_PIN, OUTPUT);
+  digitalWrite(FEEDBACK_PIN, intensity == 0 ? LOW : HIGH);
+#else
+  if (intensity == last_feedback) return;
   if (intensity == 0 || intensity == 255) {
-    led_release_pwm();
-    pinMode(LED_PIN, OUTPUT);
-    digitalWrite(LED_PIN, intensity == 0 ? LOW : HIGH);
-  } else if (led_acquire_pwm()) {
-    led_pwm->writePin(LED_PIN, (uint16_t)intensity);
+    feedback_release_pwm();
+    pinMode(FEEDBACK_PIN, OUTPUT);
+    digitalWrite(FEEDBACK_PIN, intensity == 0 ? LOW : HIGH);
+  } else if (feedback_acquire_pwm()) {
+    feedback_pwm->writePin(FEEDBACK_PIN, (uint16_t)intensity);
   } else {
     // No PWM block should be occupied in this firmware, but visibility is the
     // safe fallback if a future peripheral claims all of them.
-    pinMode(LED_PIN, OUTPUT);
-    digitalWrite(LED_PIN, HIGH);
+    pinMode(FEEDBACK_PIN, OUTPUT);
+    digitalWrite(FEEDBACK_PIN, HIGH);
   }
-  last_led = intensity;
+#endif
+  last_feedback = intensity;
 }
 
 // ---- Shared BLE contract (must match the app's BLEScanner + InjectScanner) ---
@@ -215,7 +293,14 @@ static volatile band_state_t band_state    = BAND_STANDBY;
 static band_state_t          applied_state  = (band_state_t)0xFF;  // force first apply
 #define INJECT_TIMEOUT_MS (10UL * 60UL * 1000UL)
 static uint32_t inject_entered_ms = 0;
-static volatile uint32_t blink_until_ms = 0;  // set by GATT/serial, read by led_update
+// Command contexts only advance this generation. feedback_update() owns the
+// active window and its expiration, so it never races a callback by clearing a
+// shared deadline. Simultaneous requests may coalesce but cannot cancel one.
+static volatile uint32_t find_me_request_generation = 0;
+static hrm::FindMeWindow find_me_window;
+// Bench-only serial command 't': one non-blocking, self-expiring 200 ms pulse.
+static volatile uint32_t test_tone_request_generation = 0;
+static hrm::TestToneWindow test_tone_window;
 
 // State-change requests. band_state is written ONLY by loop(); the BLE-task
 // callbacks (a GATT command write, the wake-flood in scan_cb) set one of these
@@ -235,7 +320,8 @@ static volatile bool req_inject  = false;   // -> INJECT (refused while ACTIVE)
 static bool g_hide_uuid = false;
 
 // ---- Manufacturer-data payload -----------------------------------------------
-// Bytes 0..11 are the legacy layout; 12..18 are the M6 mesh header.
+// Bytes 0..11 are the legacy layout; 12..18 are the M6 mesh header; 19..22
+// carry the full seconds-since-last-HR-measurement clock added for long rescues.
 #define MFR_OFFSET_STATE            6
 #define MFR_OFFSET_BPM              7
 #define MFR_OFFSET_BEAT_AGE         8
@@ -246,22 +332,23 @@ static bool g_hide_uuid = false;
 #define MFR_OFFSET_BOOT             15   // 1 byte
 #define MFR_OFFSET_SEQ              16   // 2 bytes, little-endian
 #define MFR_OFFSET_HOPS             18   // 1 byte
-#define MFR_LEN                     19
+#define MFR_OFFSET_MEASUREMENT_AGE  19   // uint32 little-endian seconds
+#define MFR_LEN_MESH                19   // pre-long-age mesh payload
+#define MFR_LEN                     23
 #define MFR_LEN_LEGACY              12   // pre-mesh payload: bytes 0..11 only
-#define MFR_BATTERY_TEST 54  // compile-time default; randomized per boot in setup()
-
 static uint8_t mfr_data[MFR_LEN] = {
     0xFF, 0xFF, 'B', 'A', 'N', 'D',
     0x00,              // [6]  state
     0x00,              // [7]  BPM (0 waiting / 1..254 reading / 0xFF malfunction)
     0xFF,              // [8]  beat age (none yet)
     0x00,              // [9]  counter
-    MFR_BATTERY_TEST,  // [10] battery % (placeholder)
+    0xFF,              // [10] battery % (MAX17048; 0xFF = unavailable)
     0x00,              // [11] identity present (M4)
     0x00, 0x00, 0x00,  // [12..14] originator id (set in setup from MAC)
     0x00,              // [15] boot id (random in setup)
     0x00, 0x00,        // [16..17] sequence number
     0x00,              // [18] hops (own beacon = 0)
+    0xFF, 0xFF, 0xFF, 0xFF, // [19..22] no completed HR measurement yet
 };
 
 static char    band_name[16];
@@ -423,6 +510,188 @@ static uint8_t           id_pending[IDENTITY_MAX];
 static volatile uint16_t id_pending_len   = 0;
 
 static volatile bool adv_dirty = false;
+static bool battery_adv_refresh = false;
+
+// ---- MAX17048 fuel gauge -----------------------------------------------------
+// The gauge shares the MAX30102 I2C bus (P0.17 SDA / P0.20 SCL on the AYWHP
+// board). It is read in loop() only, so no I2C operation runs from a BLE
+// callback. Missing or invalid gauge data is non-fatal and advertises 0xFF.
+#define MAX17048_POLL_MS                   60000UL
+#define MAX17048_RETRY_MS                   5000UL
+#define MAX17048_FAILURES_BEFORE_UNKNOWN       3U
+
+static bool     max17048_detected          = false;
+static bool     battery_has_sample         = false;
+static bool     battery_advertising_live   = false;
+static uint8_t  battery_read_failures      = 0;
+static uint16_t max17048_version           = 0;
+static uint16_t battery_raw_soc            = 0;
+static uint32_t battery_microvolts          = 0;
+static uint32_t battery_last_success_ms     = 0;
+static uint32_t battery_last_attempt_ms     = 0;
+static uint32_t battery_attempt_interval_ms = MAX17048_RETRY_MS;
+static hrm::LowBatteryWarning low_battery_warning;
+
+#define SHARED_I2C_BACKOFF_MS 1000UL
+static bool     shared_i2c_backoff_active = false;
+static bool     shared_i2c_fault_pending  = false;
+static bool     shared_i2c_bus_clear_attempted = false;
+static uint32_t shared_i2c_retry_at_ms    = 0;
+static uint32_t shared_i2c_timeout_count  = 0;
+
+static void shared_i2c_mark_fault(bool timed_out)
+{
+    const uint32_t now = millis();
+    shared_i2c_backoff_active = true;
+    shared_i2c_retry_at_ms = now + SHARED_I2C_BACKOFF_MS;
+    shared_i2c_fault_pending = true;
+    if (timed_out && shared_i2c_timeout_count != UINT32_MAX) shared_i2c_timeout_count++;
+}
+
+static bool shared_i2c_can_start()
+{
+    const uint32_t now = millis();
+    if (shared_i2c_backoff_active) {
+        if (!hrm_twim::deadlineReached(now, shared_i2c_retry_at_ms)) return false;
+        shared_i2c_backoff_active = false;
+    }
+
+#if defined(HR_SDA_PIN) && defined(HR_SCL_PIN)
+    // Refuse a new transaction while a peripheral is already holding the bus.
+    // Try one bounded nine-clock recovery per continuously observed line-low
+    // episode, then invalidate both clients and enter the common backoff. A hard
+    // short remains offline without hammering the pins once per retry interval.
+    if (digitalRead(HR_SDA_PIN) != HIGH || digitalRead(HR_SCL_PIN) != HIGH) {
+        if (!shared_i2c_bus_clear_attempted) {
+            shared_i2c_bus_clear_attempted = true;
+            hrm_twim::recoverBus(HR_SDA_PIN, HR_SCL_PIN);
+        }
+        shared_i2c_mark_fault(false);
+        return false;
+    }
+    shared_i2c_bus_clear_attempted = false;
+#endif
+    return true;
+}
+
+static void shared_i2c_consume_timeout()
+{
+    if (hrm_twim::takeTimeout()) shared_i2c_mark_fault(true);
+}
+
+static bool max17048_read16(uint8_t reg, uint16_t &value)
+{
+    if (!shared_i2c_can_start()) return false;
+
+    Wire.beginTransmission(soteria::max17048::kAddress);
+    if (Wire.write(reg) != 1) return false;
+    const uint8_t tx_result = Wire.endTransmission(false);
+    shared_i2c_consume_timeout();
+    if (tx_result != 0) return false;
+
+    const uint8_t rx_count = Wire.requestFrom(
+        soteria::max17048::kAddress, (size_t)2, true);
+    shared_i2c_consume_timeout();
+    if (rx_count != 2 || Wire.available() < 2) return false;
+
+    value = (uint16_t)((uint16_t)Wire.read() << 8U);
+    value |= (uint16_t)Wire.read();
+    return true;
+}
+
+static void battery_publish(uint8_t percent)
+{
+    if (mfr_data[MFR_OFFSET_BATTERY] == percent) return;
+    mfr_data[MFR_OFFSET_BATTERY] = percent;
+
+    // ACTIVE already rotates the band's own current mfr_data onto air every
+    // second. STANDBY/INJECT adverts are otherwise static, so request an
+    // advert-only refresh when the integer percentage changes. Do not use
+    // adv_dirty/apply_state(): that would restart the INJECT timeout and scanner.
+    if (battery_advertising_live && band_state != BAND_ACTIVE) battery_adv_refresh = true;
+}
+
+static void battery_note_failure(const char *reason)
+{
+#if !BATTERY_LOG
+    (void)reason;
+#endif
+    max17048_detected = false; // require VERSION verification after recovery
+    if (battery_read_failures < 0xFFU) battery_read_failures++;
+
+    if (battery_read_failures == 1U) {
+        BLOGF("[max17048] read unavailable (%s); emergency functions continue\n", reason);
+    }
+    if (battery_read_failures >= MAX17048_FAILURES_BEFORE_UNKNOWN) {
+        if (battery_has_sample) {
+            BLOGLN("[max17048] reading stale after 3 failures; advertising unknown");
+        }
+        battery_has_sample = false;
+        battery_publish(0xFFU);
+    }
+    battery_attempt_interval_ms = MAX17048_RETRY_MS;
+}
+
+static void battery_update(bool force = false)
+{
+    const uint32_t now = millis();
+    if (!force && (now - battery_last_attempt_ms) < battery_attempt_interval_ms) return;
+    battery_last_attempt_ms = now;
+
+    if (!max17048_detected) {
+        uint16_t version = 0;
+        if (!max17048_read16(soteria::max17048::kVersionRegister, version)) {
+            battery_note_failure("no response at 0x36");
+            return;
+        }
+        if (!soteria::max17048::versionSupported(version)) {
+            max17048_version = version;
+            battery_note_failure("unsupported VERSION");
+            return;
+        }
+        max17048_version = version;
+        max17048_detected = true;
+        BLOGF("[max17048] detected at 0x36 VERSION=0x%04X\n", max17048_version);
+    }
+
+    uint16_t raw_vcell = 0;
+    uint16_t raw_soc = 0;
+    if (!max17048_read16(soteria::max17048::kVcellRegister, raw_vcell) ||
+        !max17048_read16(soteria::max17048::kSocRegister, raw_soc)) {
+        battery_note_failure("sample transaction failed");
+        return;
+    }
+
+    const soteria::max17048::Sample sample =
+        soteria::max17048::decodeSample(raw_vcell, raw_soc);
+    if (!sample.valid) {
+        battery_note_failure("implausible cell/SOC data");
+        return;
+    }
+
+#if BATTERY_LOG
+    const bool recovered = !battery_has_sample || battery_read_failures != 0U;
+#endif
+    battery_has_sample = true;
+    battery_read_failures = 0;
+    battery_raw_soc = sample.rawSoc;
+    battery_microvolts = sample.microvolts;
+    battery_last_success_ms = now;
+    battery_attempt_interval_ms = MAX17048_POLL_MS;
+    battery_publish(sample.percent);
+
+#if BATTERY_LOG
+    if (recovered) {
+        const uint32_t millivolts = battery_microvolts / 1000UL;
+        BLOGF("[max17048] battery=%u%% voltage=%lu.%03luV rawSOC=%u.%02u%%\n",
+              sample.percent,
+              (unsigned long)(millivolts / 1000UL),
+              (unsigned long)(millivolts % 1000UL),
+              (unsigned)(battery_raw_soc >> 8U),
+              (unsigned)(((battery_raw_soc & 0xFFU) * 100U) / 256U));
+    }
+#endif
+}
 
 static void identity_publish_attr()
 {
@@ -542,7 +811,7 @@ static void sos_load()
 }
 
 // Write only on a real ACTIVE<->STANDBY transition to protect flash. The
-// Injector app's confirmed RST sends CMD_STANDBY, which removes this marker.
+// Injector app's confirmed RESET sends CMD_STANDBY, which removes this marker.
 static void sos_store(bool active)
 {
     if (sos_persisted == active) return;
@@ -772,14 +1041,18 @@ static uint8_t nbr_build_pkt(uint8_t* out)
 }
 
 // ---- MAX30102 heart-rate sensor (M3) ------------------------------------------
-// Register-level driver using Arduino Wire. Runs entirely from loop() (no
-// task): a poll gate keeps the FIFO drain at ~50 Hz.
-// The sensor only runs in ACTIVE; hr_update() shuts it down in STANDBY/INJECT.
-// Hot-pluggable: any I²C failure clears hr_present and the 1 s re-probe brings
-// a replugged sensor back with a full reconfigure (power-on defaults).
+// Register-level driver using the bounded shared TwoWire override. Runs entirely
+// from loop() (no task): a poll gate keeps the FIFO drain at ~50 Hz during one
+// bounded measurement window per minute. The sensor is also shut down between
+// ACTIVE windows and throughout STANDBY/INJECT.
+// Hot-pluggable: transient I²C failures publish "connected, waiting" and are
+// retried without a reset; only bounded repeated evidence publishes malfunction.
+// A replugged sensor receives a full reconfigure from power-on defaults.
 //
-// Wiring (ProMicro board): SDA = P0.17 (pad "017"), SCL = P0.20 (pad "020"),
-// VIN = 3V3 — set via -D HR_SDA_PIN=29 -D HR_SCL_PIN=28 in platformio.ini.
+// Wiring (ProMicro board): SDA = P0.17 (pad "017"), SCL = P0.20 (pad "020").
+// Power only from the breakout's verified regulated/logic-rated input; never
+// raw LiPo/B+, BOOST, or an unverified harvester output. Build pin mapping:
+// -D HR_SDA_PIN=29 -D HR_SCL_PIN=28 in platformio.ini.
 // The flags take Feather-map Arduino numbers, NOT P0.xx; the ProMicro header
 // doesn't break out the variant-default SDA P0.12 (which also has a
 // pull-down/bootloader quirk on some clones). Without the flags the build
@@ -800,7 +1073,7 @@ static uint8_t nbr_build_pkt(uint8_t* out)
 #define MAX_REG_PART_ID      0xFF
 
 // Reserved BPM byte values (shared contract): 0 = waiting, 1..254 = reading,
-// 0xFF = sensor malfunction. Beat-age byte: 0xFF = no beat this session.
+// 0xFF = sensor malfunction. Legacy measurement-age byte: 0xFF = none yet.
 #define MFR_BPM_MALFUNCTION  0xFF
 #define MFR_BEAT_AGE_NONE    0xFF
 
@@ -812,35 +1085,82 @@ static uint8_t nbr_build_pkt(uint8_t* out)
 #define HR_INTERVAL_HISTORY      5       // median over last N intervals
 #define HR_POLL_MS               20      // FIFO drain cadence (~50 Hz)
 #define HR_PROBE_RETRY_MS        1000    // re-probe cadence while absent
+#define HR_MEASUREMENT_PERIOD_MS 60000   // one bounded attempt per minute
+#define HR_MEASUREMENT_WINDOW_MS 10000   // stop sooner after first valid BPM
 
-static bool     hr_present = false;
+static hrm::HeartSensorHealth hr_health;
+static hrm::HeartMeasurementSchedule hr_measurement_schedule(
+    HR_MEASUREMENT_PERIOD_MS, HR_MEASUREMENT_WINDOW_MS);
 // Set only when a shutdown write failed after the MAX30102 may have been
 // awake. Outside ACTIVE we make one deferred retry; that contains a transient
 // bus error without polling an unplugged sensor forever on band power.
 static bool     hr_shutdown_pending = false;
+static bool     hr_may_be_awake = false;         // physical power state may outlive health state
 static bool     hr_in_contact = false;           // finger currently on the sensor
-static uint32_t hr_last_beat_ms;                 // 0 = no beat this session
+static hrm::HeartBeatTiming hr_beat_timing;       // presentation age != estimator continuity
+static hrm::HeartMeasurementClock hr_measurement_clock;
 static uint32_t hr_intervals[HR_INTERVAL_HISTORY];
 static uint32_t hr_intervals_count, hr_intervals_idx;
 static uint32_t hr_bpm;
 static uint32_t hr_next_action_ms = 0;           // shared probe/poll gate
+static bool     hr_measurement_captured = false;
+// Compact, query-only evidence for live diagnosis. These never print from the
+// 20 ms sampling path; '?' exposes the most recent MAX30102 transport failure.
+static uint32_t hr_i2c_failure_count = 0;
+static uint8_t  hr_last_failure_kind = 0;        // 'W', 'P'ointer TX, or 'R'X
+static uint8_t  hr_last_failure_reg = 0;
+static uint8_t  hr_last_failure_status = 0;      // TX result or received count
+static uint8_t  hr_last_failure_expected = 0;
+static uint32_t hr_last_failure_error_source = 0;
+
+static void hr_note_i2c_failure(uint8_t kind, uint8_t reg,
+                                uint8_t status, uint8_t expected)
+{
+    hr_i2c_failure_count++;
+    hr_last_failure_kind = kind;
+    hr_last_failure_reg = reg;
+    hr_last_failure_status = status;
+    hr_last_failure_expected = expected;
+    hr_last_failure_error_source = hrm_twim::lastErrorSource();
+}
 
 static bool hr_read_reg(uint8_t reg, uint8_t* buf, uint8_t len)
 {
+    if (!shared_i2c_can_start()) return false;
+
     Wire.beginTransmission(MAX30102_ADDR);
     Wire.write(reg);
-    if (Wire.endTransmission(false) != 0) return false;   // repeated start
-    if (Wire.requestFrom((uint8_t)MAX30102_ADDR, len) != len) return false;
+    const uint8_t tx_result = Wire.endTransmission(false);   // repeated start
+    shared_i2c_consume_timeout();
+    if (tx_result != 0) {
+        hr_note_i2c_failure('P', reg, tx_result, 0);
+        return false;
+    }
+
+    const uint8_t rx_count = Wire.requestFrom((uint8_t)MAX30102_ADDR, len);
+    shared_i2c_consume_timeout();
+    if (rx_count != len) {
+        hr_note_i2c_failure('R', reg, rx_count, len);
+        return false;
+    }
     for (uint8_t i = 0; i < len; i++) buf[i] = (uint8_t)Wire.read();
     return true;
 }
 
 static bool hr_write_reg(uint8_t reg, uint8_t val)
 {
+    if (!shared_i2c_can_start()) return false;
+
     Wire.beginTransmission(MAX30102_ADDR);
     Wire.write(reg);
     Wire.write(val);
-    return Wire.endTransmission() == 0;
+    const uint8_t result = Wire.endTransmission();
+    shared_i2c_consume_timeout();
+    if (result != 0) {
+        hr_note_i2c_failure('W', reg, result, 0);
+        return false;
+    }
+    return true;
 }
 
 static bool hr_enter_shutdown()
@@ -856,12 +1176,12 @@ static bool hr_probe()
     return hr_read_reg(MAX_REG_PART_ID, &part_id, 1) && part_id == MAX30102_PART_ID;
 }
 
-static void hr_reset_detect()
+static void hr_reset_detect(bool clear_published_bpm = true)
 {
-    // hr_last_beat_ms is intentionally NOT reset here: it must survive
-    // transient finger-off / I²C glitches so the broadcast "seconds since
-    // last beat" keeps counting up across them. A full wipe (new session)
-    // happens in hr_wake() / hr_sleep().
+    // Preserve presentation age through finger-off / transport recovery, but
+    // break estimator continuity so the gap cannot become the next BPM interval.
+    // A full wipe happens only for a fresh or explicitly inactive session.
+    hr_beat_timing.resetEstimator();
     // Note the PBA detector's internal state (DC estimator, FIR ring) has no
     // reset API and doesn't need one — it's designed to stream continuously
     // and re-adapts to a fresh contact on its own within ~1 s.
@@ -869,7 +1189,43 @@ static void hr_reset_detect()
     hr_intervals_count = 0;
     hr_intervals_idx = 0;
     hr_bpm = 0;
+    if (clear_published_bpm) mfr_data[MFR_OFFSET_BPM] = 0;
+}
+
+static void hr_publish_inactive()
+{
+    hr_reset_detect();
+    hr_beat_timing.resetSession();
+    hr_measurement_clock.reset();
+    hr_measurement_schedule.reset();
+    hr_measurement_captured = false;
     mfr_data[MFR_OFFSET_BPM] = 0;
+    mfr_data[MFR_OFFSET_BEAT_AGE] = MFR_BEAT_AGE_NONE;
+    for (uint8_t i = 0; i < 4; ++i) {
+        mfr_data[MFR_OFFSET_MEASUREMENT_AGE + i] = 0xFFU;
+    }
+}
+
+static void shared_i2c_apply_fault()
+{
+    if (!shared_i2c_fault_pending) return;
+    shared_i2c_fault_pending = false;
+
+    max17048_detected = false;
+    battery_has_sample = false;
+    battery_read_failures = MAX17048_FAILURES_BEFORE_UNKNOWN;
+    battery_attempt_interval_ms = MAX17048_RETRY_MS;
+    battery_publish(0xFFU);
+
+    if (hr_may_be_awake) hr_shutdown_pending = true;
+    hr_health.reset();
+    if (band_state == BAND_ACTIVE) {
+        hr_reset_detect();
+        mfr_data[MFR_OFFSET_BPM] = MFR_BPM_MALFUNCTION;
+    } else {
+        hr_publish_inactive();
+    }
+    hr_next_action_ms = shared_i2c_retry_at_ms;
 }
 
 // Full register-level configure, leaving the chip in shutdown. Run on every
@@ -896,13 +1252,15 @@ static bool hr_configure()
     return hr_write_reg(MAX_REG_MODE, 0x80);                     // remain in SHDN
 }
 
-// Take the configured sensor out of shutdown and start sampling — a fresh
-// session: the "last beat" timestamp is wiped so the phone-side timer starts
-// at "no beat yet" instead of carrying state across sessions.
-static bool hr_wake()
+// Take the configured sensor out of shutdown and start sampling. A fresh
+// session wipes measurement timing; transient transport recovery keeps the
+// last completed reading so the phone timer remains truthful.
+static bool hr_wake(bool fresh_session)
 {
-    hr_reset_detect();
-    hr_last_beat_ms = 0;
+    // Preserve the last completed BPM during a later one-minute window. The
+    // advancing measurement-age field tells the app exactly how old it is.
+    hr_reset_detect(fresh_session);
+    if (fresh_session) hr_beat_timing.resetSession();
     if (!hr_write_reg(MAX_REG_FIFO_WR_PTR, 0)) return false;
     if (!hr_write_reg(MAX_REG_OVF_COUNTER, 0)) return false;
     if (!hr_write_reg(MAX_REG_FIFO_RD_PTR, 0)) return false;
@@ -913,9 +1271,25 @@ static bool hr_wake()
 // retain a bounded retry request; an unplugged sensor still clears local state.
 static void hr_sleep()
 {
-    hr_shutdown_pending = !hr_enter_shutdown();
-    hr_reset_detect();
-    hr_last_beat_ms = 0;
+    const bool shutdown_ok = hr_enter_shutdown();
+    hr_shutdown_pending = !shutdown_ok;
+    // Logical ownership is dropped now; shutdown_pending represents the one
+    // remaining physical-containment retry so STANDBY cannot write every loop.
+    hr_may_be_awake = false;
+    hr_health.reset();
+    hr_publish_inactive();
+    hr_next_action_ms = hr_shutdown_pending ? millis() + HR_PROBE_RETRY_MS : 0;
+}
+
+// End one ACTIVE measurement attempt without discarding the configured-device
+// evidence or last completed reading. The MAX30102 remains in shutdown until
+// the 60-second start-to-start scheduler opens the next bounded window.
+static void hr_pause_sampling()
+{
+    const bool shutdown_ok = hr_enter_shutdown();
+    hr_shutdown_pending = !shutdown_ok;
+    hr_may_be_awake = false;
+    hr_reset_detect(false);
     hr_next_action_ms = hr_shutdown_pending ? millis() + HR_PROBE_RETRY_MS : 0;
 }
 
@@ -961,8 +1335,8 @@ static void hr_process_sample(uint32_t ir)
 
     // A beat. The PBA trigger fires at the zero-crossing shortly after the
     // true peak — a near-constant lag, so inter-beat INTERVALS are unbiased.
-    if (hr_last_beat_ms != 0) {
-        uint32_t interval_ms = now - hr_last_beat_ms;
+    uint32_t interval_ms = 0;
+    if (hr_beat_timing.noteBeat(now, interval_ms)) {
         if (interval_ms >= HR_PEAK_MIN_INTERVAL_MS &&
             interval_ms <= HR_PEAK_MAX_INTERVAL_MS) {
 
@@ -977,25 +1351,27 @@ static void hr_process_sample(uint32_t ir)
             hr_bpm = 60000u / median;
             // Clamp at 254 — 255 is reserved for the malfunction sentinel.
             mfr_data[MFR_OFFSET_BPM] = (uint8_t)(hr_bpm > 254 ? 254 : hr_bpm);
+            hr_measurement_clock.recordMeasurement(now);
+            hr_measurement_captured = true;
 
             HLOGF("[hr] beat: interval=%4lu ms  BPM=%3lu\n",
                   (unsigned long)interval_ms, (unsigned long)hr_bpm);
         }
     }
-    hr_last_beat_ms = now;
 }
 
-// Called every loop() pass. State machine: OFF outside ACTIVE; probing (1 s
-// retry, malfunction broadcast) while absent in ACTIVE; FIFO drain at ~50 Hz
-// while present. All HR state lives in the loop() context — no locking.
+// Called every loop() pass. State machine: OFF outside ACTIVE; bounded
+// probe/recovery while unavailable; FIFO drain at ~50 Hz while configured.
+// A transient sample error clears the reading to BPM=0 but does not redefine a
+// physically confirmed sensor as missing. Only repeated, bounded fault evidence
+// is allowed to publish the 0xFF malfunction sentinel.
 static void hr_update()
 {
     uint32_t now = millis();
 
     if (band_state != BAND_ACTIVE) {
-        if (hr_present) {
+        if (hr_may_be_awake || hr_health.sensorConfirmed() || hr_health.canSample()) {
             hr_sleep();
-            hr_present = false;
             HLOGLN("[hr] sensor OFF");
         } else if (hr_shutdown_pending &&
                    (int32_t)(now - hr_next_action_ms) >= 0) {
@@ -1003,31 +1379,85 @@ static void hr_update()
             // the request regardless so a physically unplugged module cannot
             // create a permanent 1 Hz I2C wake-up in STANDBY.
             hr_shutdown_pending = false;
-            (void)hr_enter_shutdown();
+            if (hr_enter_shutdown()) hr_may_be_awake = false;
             hr_next_action_ms = 0;
         }
         return;
     }
 
-    if (!hr_present) {
-        if ((int32_t)(now - hr_next_action_ms) < 0) return;
+    // A completed/expired window leaves the MAX30102 in physical shutdown.
+    // Make one delayed containment retry if that shutdown write failed, but do
+    // not turn a missing module into a permanent I2C poll between windows.
+    if (!hr_measurement_schedule.windowActive() && hr_shutdown_pending &&
+        (int32_t)(now - hr_next_action_ms) >= 0) {
+        hr_shutdown_pending = false;
+        if (hr_enter_shutdown()) hr_may_be_awake = false;
+        hr_next_action_ms = 0;
+    }
+
+    if (!hr_measurement_schedule.windowActive()) {
+        if (!hr_measurement_schedule.startDue(now)) return;
+
+        hr_measurement_schedule.beginWindow(now);
+        hr_measurement_captured = false;
+
+        // A previously configured sensor only needs FIFO reset + mode wake.
+        // A missing/recovering one falls through to the bounded probe path.
+        if (hr_health.canSample()) {
+            if (hr_wake(false)) {
+                hr_may_be_awake = true;
+                hr_shutdown_pending = false;
+                hr_next_action_ms = now;
+                HLOGLN("[hr] one-minute measurement window started");
+            } else {
+                hr_health.noteConfigureFailure();
+                hr_reset_detect(false);
+                hr_next_action_ms = now + HR_PROBE_RETRY_MS;
+            }
+        }
+    }
+
+    if (hr_measurement_schedule.windowExpired(now)) {
+        if (hr_may_be_awake) hr_pause_sampling();
+        hr_measurement_schedule.finishWindow();
+        HLOGLN("[hr] measurement window expired; sensor OFF until next minute");
+        return;
+    }
+
+    if (!hr_health.canSample()) {
+        if (!hrm_twim::deadlineReachedOrImmediate(now, hr_next_action_ms)) return;
+
+        const bool was_confirmed = hr_health.sensorConfirmed();
         const bool probed = hr_probe();
         const bool configured = probed && hr_configure();
-        const bool awake = configured && hr_wake();
+        const bool awake = configured && hr_wake(!was_confirmed);
         if (awake) {
-            hr_present = true;
+            hr_health.noteConfigureSuccess();
+            hr_may_be_awake = true;
             hr_shutdown_pending = false;
-            hr_next_action_ms = now;   // start polling immediately
-            HLOGLN("[hr] sensor ON");
+            // A new/reconnected device must prove several FIFO transactions
+            // before withdrawing '!'; a transient recovery stays as '-'.
+            mfr_data[MFR_OFFSET_BPM] = hr_health.sensorConfirmed()
+                ? 0 : MFR_BPM_MALFUNCTION;
+            hr_next_action_ms = now;   // start probation/polling immediately
+            HLOGLN(was_confirmed ? "[hr] sensor recovered" : "[hr] sensor probation");
         } else {
             // Once probe() succeeded, a later configure/wake failure may have
             // occurred after RESET cleared SHDN. Contain it immediately; a
             // failed containment write remains armed for the non-ACTIVE path.
-            if (probed) hr_shutdown_pending = !hr_enter_shutdown();
-            if (mfr_data[MFR_OFFSET_BPM] != MFR_BPM_MALFUNCTION)
-                HLOGLN("[hr] sensor not responding -> broadcasting MALFUNCTION");
-            mfr_data[MFR_OFFSET_BPM] = MFR_BPM_MALFUNCTION;
+            if (probed) {
+                const bool shutdown_ok = hr_enter_shutdown();
+                hr_shutdown_pending = !shutdown_ok;
+                hr_may_be_awake = !shutdown_ok;
+            }
+            hr_health.noteConfigureFailure();
+            hr_reset_detect();
+            mfr_data[MFR_OFFSET_BPM] = hr_health.sensorConfirmed()
+                ? 0 : MFR_BPM_MALFUNCTION;
             hr_next_action_ms = now + HR_PROBE_RETRY_MS;
+            HLOGLN(hr_health.sensorConfirmed()
+                ? "[hr] recovery probe failed; retaining connected/waiting"
+                : "[hr] sensor unavailable -> broadcasting MALFUNCTION");
         }
         return;
     }
@@ -1035,33 +1465,25 @@ static void hr_update()
     if ((int32_t)(now - hr_next_action_ms) < 0) return;
     hr_next_action_ms = now + HR_POLL_MS;
 
+    bool io_ok = true;
+    bool sampled_fifo_data = false;
     uint8_t wr = 0, rd = 0;
     if (!hr_read_reg(MAX_REG_FIFO_WR_PTR, &wr, 1) ||
         !hr_read_reg(MAX_REG_FIFO_RD_PTR, &rd, 1)) {
-        HLOGLN("[hr] I/O failure -> re-probing");
-        hr_shutdown_pending = !hr_enter_shutdown();
-        hr_reset_detect();
-        mfr_data[MFR_OFFSET_BPM] = MFR_BPM_MALFUNCTION;
-        hr_present = false;
-        hr_next_action_ms = now + HR_PROBE_RETRY_MS;
-        return;
+        io_ok = false;
     }
 
-    int avail = (int)((uint8_t)(wr - rd) & 0x1F);
+    int avail = io_ok ? (int)((uint8_t)(wr - rd) & 0x1F) : 0;
     // SpO2 mode: 6 bytes/sample (3 RED + 3 IR). The Wire RX buffer is small,
     // so drain in 5-sample (30-byte) transactions instead of one big read.
-    while (avail > 0) {
+    while (io_ok && avail > 0) {
         int n = avail > 5 ? 5 : avail;
         uint8_t buf[5 * 6];
         if (!hr_read_reg(MAX_REG_FIFO_DATA, buf, (uint8_t)(n * 6))) {
-            HLOGLN("[hr] I/O failure -> re-probing");
-            hr_shutdown_pending = !hr_enter_shutdown();
-            hr_reset_detect();
-            mfr_data[MFR_OFFSET_BPM] = MFR_BPM_MALFUNCTION;
-            hr_present = false;
-            hr_next_action_ms = now + HR_PROBE_RETRY_MS;
-            return;
+            io_ok = false;
+            break;
         }
+        sampled_fifo_data = true;
         for (int i = 0; i + 6 <= n * 6; i += 6) {
             uint32_t ir = ((uint32_t)(buf[i + 3] & 0x03) << 16)
                         | ((uint32_t) buf[i + 4]         <<  8)
@@ -1069,6 +1491,37 @@ static void hr_update()
             hr_process_sample(ir);
         }
         avail -= n;
+    }
+
+    if (!io_ok) {
+        const bool recovery_needed = hr_health.noteSampleFailure();
+        hr_reset_detect();
+        mfr_data[MFR_OFFSET_BPM] = hr_health.sensorConfirmed()
+            ? 0 : MFR_BPM_MALFUNCTION;
+        if (recovery_needed) {
+            // Do not issue another write on a bus that just failed and do not
+            // reset/power-cycle on a single NACK. Back off, then reconfigure.
+            hr_next_action_ms = now + HR_PROBE_RETRY_MS;
+            HLOGLN("[hr] sustained I/O failure -> bounded recovery");
+        } else {
+            HLOGLN("[hr] transient I/O failure -> retaining connected/waiting");
+        }
+        return;
+    }
+
+    hr_health.noteSampleSuccess(sampled_fifo_data);
+    if (!hr_health.sensorConfirmed()) {
+        mfr_data[MFR_OFFSET_BPM] = MFR_BPM_MALFUNCTION;
+    } else if (mfr_data[MFR_OFFSET_BPM] == MFR_BPM_MALFUNCTION) {
+        // FIFO-data probation completed: connected, no valid reading yet.
+        mfr_data[MFR_OFFSET_BPM] = 0;
+        HLOGLN("[hr] sensor confirmed");
+    }
+
+    if (hr_measurement_captured) {
+        hr_pause_sampling();
+        hr_measurement_schedule.finishWindow();
+        HLOGLN("[hr] measurement captured; sensor OFF until next minute");
     }
 }
 
@@ -1137,7 +1590,7 @@ static void id_read_authorize_cb(uint16_t conn_hdl, BLECharacteristic*,
 #define TX_DBM_FAST      8
 
 // Build + (re)start advertising with an arbitrary mfr payload. Used both for the
-// band's own beacon (mfr_data) and for relayed packets. The 19-byte mfr lives in
+// band's own beacon (mfr_data) and for relayed packets. The 23-byte mfr lives in
 // the primary adv; the 128-bit service UUID + name move to the scan response
 // (the UUID is what Soteria filters on, so it must stay discoverable).
 static void start_adv_with(const uint8_t* mfr, uint8_t len)
@@ -1196,7 +1649,7 @@ static void scan_cb(ble_gap_evt_adv_report_t* report)
 
     // The wake-flood only needs bytes 0..6 (magic + state), which the legacy
     // 12-byte pre-mesh payload also carries — so a legacy band in SOS can wake
-    // nRF52 neighbours too. The mesh header (relay path) needs all 19.
+    // nRF52 neighbours too. The mesh header (relay path) needs at least 19.
     if (len >= MFR_LEN_LEGACY &&
         buf[0] == 0xFF && buf[1] == 0xFF &&
         buf[2] == 'B' && buf[3] == 'A' && buf[4] == 'N' && buf[5] == 'D') {
@@ -1235,7 +1688,7 @@ static void scan_cb(ble_gap_evt_adv_report_t* report)
 
         // Legacy 12-byte ACTIVE packet: it can wake us (handled above)
         // but carries no mesh header, so there is nothing to relay.
-        if (len < MFR_LEN) {
+        if (len < MFR_LEN_MESH) {
             Bluefruit.Scanner.resume();
             return;
         }
@@ -1277,7 +1730,7 @@ static void scan_cb(ble_gap_evt_adv_report_t* report)
 
         if (hops < MESH_TTL_MAX) {
             buf[MFR_OFFSET_HOPS] = hops + 1;
-            relay_enqueue(buf, MFR_LEN);
+            relay_enqueue(buf, len);
             MLOGF("[mesh]   -> queued relay as h=%u\n", hops + 1);
         } else {
             MLOGF("[mesh]   -> TTL reached (h=%u) -> no relay\n", hops);
@@ -1366,6 +1819,11 @@ static void apply_state()
         sos_store(false);
     }
 
+    // The sensor is intentionally shut down outside ACTIVE. Publish waiting
+    // before constructing the state advert; never leak stale BPM or 0xFF from
+    // the prior ACTIVE session into STANDBY/INJECT.
+    if (band_state != BAND_ACTIVE) hr_publish_inactive();
+
     mfr_data[MFR_OFFSET_STATE] = (uint8_t)band_state;
     mfr_data[MFR_OFFSET_HOPS]  = 0;            // own beacon is always hop 0
     Bluefruit.setTxPower(fast ? TX_DBM_FAST : TX_DBM_STANDBY);
@@ -1375,6 +1833,7 @@ static void apply_state()
     relayq_flush();   // pending relays from a previous state are stale by definition
     nbr_clear();      // neighbour links from a previous ACTIVE period are stale too
     start_adv_with(mfr_data, MFR_LEN);
+    battery_adv_refresh = false; // the full state advert already carries the latest value
 
     // Scanner duty per state: a low-duty WAKE SNIFF in STANDBY (so the SOS flood
     // can reach a sleeping band) and a full-duty relay scan in ACTIVE. A hidden
@@ -1401,7 +1860,7 @@ static void cmd_write_cb(uint16_t, BLECharacteristic*, uint8_t* data, uint16_t l
     switch (data[0]) {
         case CMD_WAKE:    req_wake    = true; break;
         case CMD_STANDBY: req_standby = true; break;
-        case CMD_BLINK:   blink_until_ms = millis() + LED_BLINK_MS; break;
+        case CMD_BLINK:   ++find_me_request_generation; break;
         case CMD_INJECT:  req_inject   = true; break;  // SOS lockout applied in loop()
     }
 }
@@ -1409,28 +1868,60 @@ static void cmd_write_cb(uint16_t, BLECharacteristic*, uint8_t* data, uint16_t l
 static void connect_cb(uint16_t)             { Serial.println("[band_nrf52] central connected"); }
 static void disconnect_cb(uint16_t, uint8_t) { Serial.println("[band_nrf52] central disconnected"); }
 
-// ---- LED state machine (non-blocking) ----------------------------------------
-static void led_update()
+// ---- Feedback state machine (non-blocking) -----------------------------------
+static void feedback_update()
 {
-    uint32_t now = millis();
+    const uint32_t now = millis();
+    const band_state_t state = band_state;
 
-    // Find-me blink window. blink_until_ms is set from the BLE/serial context; we
-    // NEVER write it here — clearing it after the window would race a CMD_BLINK
-    // that landed just after the expiry check and swallow the ping. A past
-    // deadline simply fails the compare and falls through to the steady LED.
-    uint32_t blink_deadline = blink_until_ms;   // single volatile read
-    if (blink_deadline && (int32_t)(blink_deadline - now) > 0) {
-        bool on = ((now / LED_BLINK_HALF_MS) & 1) == 0;
-        led_apply(on ? 255 : 0);
+    // Explicit user commands take priority over autonomous low-battery
+    // feedback. Request generations are the only cross-context state; the
+    // loop-owned windows cannot swallow a concurrent command while expiring.
+    const uint32_t test_tone_generation = test_tone_request_generation;
+    const bool test_tone_active = test_tone_window.update(now, test_tone_generation);
+    const uint32_t find_me_generation = find_me_request_generation;
+    const bool find_me_active = find_me_window.update(now, find_me_generation);
+
+    const bool low_battery_on = low_battery_warning.update(
+        now,
+        battery_has_sample,
+        mfr_data[MFR_OFFSET_BATTERY],
+        state == BAND_ACTIVE,
+        find_me_active || test_tone_active);
+
+    if (test_tone_active) {
+        feedback_apply(255);
         return;
     }
 
-    switch (band_state) {
-        case BAND_STANDBY: led_apply(0); break;
-        case BAND_ACTIVE:  led_apply(LED_DIM_LEVEL); break;
+    if (find_me_active) {
+        feedback_apply(find_me_window.outputOn(now) ? 255 : 0);
+        return;
+    }
+
+    if (low_battery_warning.burstActive()) {
+        // Claim both the on and off phases so the INJECT strobe/chirp cannot
+        // fill the intended gaps and collapse three distinct beeps into noise.
+        feedback_apply(low_battery_on ? 255 : 0);
+        return;
+    }
+
+    switch (state) {
+        case BAND_STANDBY:
+            feedback_apply(0);
+            break;
+        case BAND_ACTIVE:
+#if defined(BAND_PIEZO_PIN) || defined(BAND_ACTIVE_BUZZER_PIN)
+            // SOS must not produce the autonomous battery warning or a steady
+            // tone. The development LED retains its established dim SOS state.
+            feedback_apply(0);
+#else
+            feedback_apply(LED_DIM_LEVEL);
+#endif
+            break;
         case BAND_INJECT: {
-            bool on = ((now / LED_STROBE_HALF_MS) & 1) == 0;
-            led_apply(on ? 255 : 0);
+            const bool on = ((now / LED_STROBE_HALF_MS) & 1U) == 0U;
+            feedback_apply(on ? 255 : 0);
             break;
         }
     }
@@ -1450,15 +1941,16 @@ static void tick()
     mfr_data[MFR_OFFSET_COUNTER]++;
     counter32++;
 
-    // Seconds since the last detected heartbeat (M3). 0xFF = no beat this
-    // session; capped at 254 to leave 0xFF free as the sentinel. Outside
-    // ACTIVE the sensor is off and hr_last_beat_ms is 0, so this naturally
-    // broadcasts "none".
-    if (hr_last_beat_ms == 0) {
-        mfr_data[MFR_OFFSET_BEAT_AGE] = MFR_BEAT_AGE_NONE;
-    } else {
-        uint32_t age_s = (now - hr_last_beat_ms) / 1000;
-        mfr_data[MFR_OFFSET_BEAT_AGE] = (uint8_t)(age_s > 254 ? 254 : age_s);
+    // Keep the legacy one-byte age for older apps, and always carry the full
+    // uint32 little-endian measurement age in bytes 19..22. The accumulator is
+    // independent of millis() wrap and saturates rather than ever becoming a
+    // dangerously false recent value. UINT32_MAX means no completed reading.
+    hr_measurement_clock.observe(now);
+    mfr_data[MFR_OFFSET_BEAT_AGE] = hr_measurement_clock.legacyAgeSeconds();
+    const uint32_t measurement_age_s = hr_measurement_clock.ageSeconds();
+    for (uint8_t i = 0; i < 4; ++i) {
+        mfr_data[MFR_OFFSET_MEASUREMENT_AGE + i] =
+            (uint8_t)((measurement_age_s >> (8U * i)) & 0xFFU);
     }
 
     char buf[16];
@@ -1472,14 +1964,60 @@ static void tick()
 // ---- Serial control / status -------------------------------------------------
 static void print_status()
 {
-    Serial.printf("[status] %s state=%s%s id=%02X%02X%02X boot=%u seq=%u identity=%s(v%u) hr=%s bpm=%u scanning=%d\n",
+    const char* hr_mode = band_state != BAND_ACTIVE ? "inactive" :
+        !hr_measurement_schedule.windowActive() ? "resting" :
+        hr_health.canSample()
+            ? (hr_health.sensorConfirmed() ? "sampling" : "probation")
+            : (hr_health.sensorConfirmed() ? "recovering" : "fault");
+    Serial.printf("[status] %s state=%s%s id=%02X%02X%02X boot=%u seq=%u identity=%s(v%u) hr=%s bpm=%u hr_mode=%s scanning=%d hr_age_s=%lu",
                   band_name,
                   band_state == BAND_STANDBY ? "STANDBY" :
                   band_state == BAND_ACTIVE  ? "ACTIVE"  : "INJECT",
                   g_hide_uuid ? " (HIDDEN ORIGINATOR)" : "",
                   my_id[0], my_id[1], my_id[2], boot_id, own_seq,
                   identity_len ? "present" : "empty", identity_ver,
-                  hr_present ? "on" : "off", mfr_data[MFR_OFFSET_BPM], scanning);
+                  hr_health.sensorConfirmed() ? "on" : "off",
+                  mfr_data[MFR_OFFSET_BPM], hr_mode, scanning,
+                  (unsigned long)hr_measurement_clock.ageSeconds());
+    if (battery_has_sample) {
+        const uint32_t millivolts = battery_microvolts / 1000UL;
+        const uint16_t raw_soc_hundredths =
+            soteria::max17048::socHundredthsFromRaw(battery_raw_soc);
+        Serial.printf(
+                      " battery=%u%% voltage=%lu.%03luV "
+                      "raw_soc=%u.%02u%% "
+                      "raw_soc_hex=0x%04X max17048=0x%04X "
+                      "battery_age_ms=%lu battery_failures=%u",
+                      mfr_data[MFR_OFFSET_BATTERY],
+                      (unsigned long)(millivolts / 1000UL),
+                      (unsigned long)(millivolts % 1000UL),
+                      (unsigned)(raw_soc_hundredths / 100U),
+                      (unsigned)(raw_soc_hundredths % 100U),
+                      (unsigned)battery_raw_soc,
+                      max17048_version,
+                      (unsigned long)(millis() - battery_last_success_ms),
+                      (unsigned)battery_read_failures);
+    } else {
+        Serial.printf(" battery=unknown max17048=%s failures=%u",
+                      max17048_detected ? "detected" : "unavailable",
+                      battery_read_failures);
+    }
+    Serial.printf(" hr_i2c_failures=%lu hr_last=%c@%02X:%u/%u/e%lX hr_strikes=%u hr_sample_failures=%u i2c_timeouts=%lu",
+                  (unsigned long)hr_i2c_failure_count,
+                  hr_last_failure_kind ? (char)hr_last_failure_kind : '-',
+                  hr_last_failure_reg,
+                  hr_last_failure_status,
+                  hr_last_failure_expected,
+                  (unsigned long)hr_last_failure_error_source,
+                  hr_health.faultStrikes(),
+                  hr_health.consecutiveSampleFailures(),
+                  (unsigned long)shared_i2c_timeout_count);
+    Serial.printf(" feedback=%s pin=D%u output=%s test_tone=%s",
+                  FEEDBACK_MODE,
+                  (unsigned)FEEDBACK_PIN,
+                  last_feedback > 0 ? "on" : "off",
+                  test_tone_window.active() ? "active" : "idle");
+    Serial.println();
 }
 
 static void handle_serial()
@@ -1490,7 +2028,8 @@ static void handle_serial()
             case 'w': g_hide_uuid = false; req_wake = true; break;
             case 'o': g_hide_uuid = true;  req_wake = true; break; // hidden originator
             case 's': g_hide_uuid = false; req_standby = true; break;
-            case 'b': blink_until_ms = millis() + LED_BLINK_MS; break;
+            case 'b': ++find_me_request_generation; break;
+            case 't': ++test_tone_request_generation; break;
             case 'i': if (band_state != BAND_ACTIVE) { band_state = BAND_INJECT; g_hide_uuid = false; adv_dirty = true; } break;
             case '?': print_status(); break;
             default:  break;   // ignore newlines etc.
@@ -1503,8 +2042,11 @@ void setup()
 {
     Serial.begin(115200);
 
-    pinMode(LED_PIN, OUTPUT);
-    led_apply(0);
+    // Preload the output latch LOW before enabling the MOSFET-gate pin so an
+    // active-buzzer build cannot chirp during GPIO direction setup.
+    digitalWrite(FEEDBACK_PIN, LOW);
+    pinMode(FEEDBACK_PIN, OUTPUT);
+    feedback_apply(0);
 
     // I²C for the MAX30102 (M3). Bus-only init — the sensor itself is probed
     // on demand from hr_update(), so a missing/unplugged sensor at boot
@@ -1536,9 +2078,6 @@ void setup()
 
     randomSeed(micros() ^ ((uint32_t)mac[0] << 16 | mac[1] << 8 | mac[2]));
     boot_id = (uint8_t)random(1, 256);    // 1..255 (avoid 0 as a sentinel)
-    // Battery placeholder (no fuel gauge yet): per-boot random 20..100 so the
-    // fleet doesn't show identical 54s; stays above the app's <20 % red alarm.
-    mfr_data[MFR_OFFSET_BATTERY] = (uint8_t)random(20, 101);
 
     mfr_data[MFR_OFFSET_ORIG + 0] = my_id[0];
     mfr_data[MFR_OFFSET_ORIG + 1] = my_id[1];
@@ -1583,12 +2122,17 @@ void setup()
 
     Bluefruit.Advertising.restartOnDisconnect(true);
     apply_state();   // persisted state → advertising + matching scanner duty
+    battery_advertising_live = true;
+
+    // Leave optional battery telemetry unknown during setup. loop() performs the
+    // first probe after the 5 s retry gate, comfortably beyond the MAX17048's
+    // first-SOC-after-POR interval, without delaying persisted state or BLE.
 
     Serial.printf("[band_nrf52] M6 wake-flood mesh up: %s (identity %s)\n",
                   band_name, identity_len ? "present" : "empty");
     Serial.println("[band_nrf52] SOS spreads automatically: wake one band (SOS/'w') and it wakes its");
     Serial.println("[band_nrf52]   neighbours hop-by-hop. keys: w=wake(SOS) s=standby b=blink i=inject");
-    Serial.println("[band_nrf52]   o=hidden-originator(test) ?=status   Reset SOS with Soteria Inject RST.");
+    Serial.println("[band_nrf52]   o=hidden-originator(test) ?=status   Reset SOS with Soteria Inject RESET.");
 }
 
 void loop()
@@ -1657,6 +2201,18 @@ void loop()
     if (band_state != applied_state || adv_dirty) {
         adv_dirty = false;
         apply_state();
+    }
+
+    // Refresh a static STANDBY/INJECT payload without reapplying the whole
+    // state machine (which would reset INJECT's ten-minute timeout and scanner).
+    if (battery_adv_refresh) {
+        if (band_state == BAND_ACTIVE) {
+            battery_adv_refresh = false; // ACTIVE's own-beacon scheduler uses live mfr_data
+        } else if (!Bluefruit.connected()) {
+            battery_adv_refresh = false;
+            hr_publish_inactive();
+            start_adv_with(mfr_data, MFR_LEN);
+        }
     }
 
     if (band_state == BAND_INJECT &&
@@ -1787,15 +2343,16 @@ void loop()
         }
     }
 
+    battery_update(false);
+    shared_i2c_apply_fault();
     hr_update();
+    shared_i2c_apply_fault();
     tick();
-    led_update();
+    feedback_update();
 
     // Poll fast (5 ms) only where latency matters: ACTIVE/INJECT (relay backoff
-    // timing, 10 Hz strobe) or an in-flight find-me blink. Idle STANDBY relaxes
-    // to 50 ms — the wake-flood is unaffected (req_wake is caught on the next
-    // pass; 50 ms is noise against the ~2 s sniff cadence) and the CPU wakes
-    // 20x/s instead of 200x/s, the floor M5 light-sleep will build on.
-    bool blinking = blink_until_ms && (int32_t)(blink_until_ms - millis()) > 0;
-    delay((band_state == BAND_STANDBY && !blinking) ? 50 : 5);
+    // timing, 10 Hz feedback) or an in-flight explicit feedback command. Idle
+    // STANDBY relaxes to 50 ms; that still resolves each 100 ms battery phase.
+    const bool feedback_busy = find_me_window.active() || test_tone_window.active();
+    delay((band_state == BAND_STANDBY && !feedback_busy) ? 50 : 5);
 }

@@ -21,8 +21,8 @@ reworked in 1.13.2.
 lands from 0.9 after a ~300 ms delay; its toolbar bubbles, section headers and band bubbles then
 stagger in top-to-bottom via `.depthEntrance(index:mode:)` (toolbar row = index 0, index capped
 at 11). Find's SOS dome and map switch come last via `.depthBottomEntrance(delay:)` with a
-+170 pt rise — dome at 880 ms, map switch trailing at 1130 ms. **The +250 ms gap between those
-two is a v1.14 user request; don't re-sync them.**
++170 pt rise — map switch at 580 ms, dome at 880 ms. **The map switch's 300 ms lead is
+Codebase improvement 8; don't reverse or re-sync them.**
 
 On exit the dome and map switch simply ride the outgoing surface, and every within-mode
 transition (`.opacity` dome, `.scale` map switch) is untouched.
@@ -72,7 +72,34 @@ opacity 1 so the mid-fade can never blend through to white). `SOSCountdownLadder
 
 `WindowAnchoredPattern` / `\.soteriaWindowSize` (v1.13.1, SoteriaDesign.swift) remain on the
 backdrop and ring overlays as defense-in-depth — they preserve identity when layout is healthy and
-still cover the survey map's own in-surface `SoteriaBackdrop()` during a flip-from-map.
+still cover the survey map's own in-surface `SoteriaBackdrop()` during a flip-from-map. The map's
+neutral (`mode == nil`) backdrop must paint an opaque `systemGroupedBackground` base before its
+blue/purple tint gradient: the root Find backdrop intentionally stays mounted, so a translucent map
+layer leaks its red dot grid and target rings through the canvas.
+
+## Band battery availability
+
+Both `BandRow` and `InjectBandRow` keep the battery affordance visible when advertisement offset 10
+is unavailable (`0xFF` maps to `nil` in both scanners): an empty battery icon is paired with a red
+warning triangle rather than hiding the battery UI. The pair has the VoiceOver label “Battery gauge
+unavailable”. If the band itself is lost or unreachable, the pair becomes unavailable grey like all
+other stale row telemetry.
+
+### On-band almost-empty warning
+
+A known MAX17048 reading in the same range as the app's empty battery symbol (`0...12%`) starts
+three 100 ms feedback pulses immediately, then every ten minutes while the reading remains low.
+`BAND_ACTIVE` suppresses and immediately stops the autonomous burst; an overdue warning starts after
+SOS ends. Find Me remains higher priority, unknown/stale gauge data remains silent, and a recovered
+reading rearms the next low transition. `HRM-LowBatteryWarning.h` owns the non-blocking, rollover-safe
+scheduler so the timing can be executed on the host.
+
+The development build uses the onboard LED as a safe feedback proxy. The separately compiled
+`band_nrf52_piezo` environment (and future `BOARD_SOTERIA_A` path) drives the passive piezo at
+4 kHz / 50% duty on BUZZ P0.13 (Arduino D25) through its transistor. The GPIO is the 3.3 V
+logic-reference gate drive only; Rev-A load power flows from switched VSYS through the piezo and
+N-FET to GND. Both PlatformIO paths compile; audible output still requires the piezo hardware and
+was not claimed from a no-piezo development board.
 
 ---
 
@@ -135,11 +162,14 @@ after 1.2.1:
 - The countdown task sleeps to **deadlines computed off one start instant**
   (`Task.sleep(until:clock:)`), not three chained 1 s sleeps, which drifted late.
 
-**Completion and radiate.** A completed hold zeroes the rungs in the same tick that sets
-`sosRadiateStart`, so the ladder's fade-out IS the hand-off into the cascade. Completion fires a
-`.success` notification haptic and `activateSOS()` → `scanner.wakeAll()`.
+**Completion and radiate.** A completed hold enqueues the real `CMD_WAKE` burst for every directly
+commandable band, zeroes the rungs, and sets `sosRadiateStart` in the same tick, so the ladder's
+fade-out IS the hand-off into the cascade. Completion fires a `.success` notification haptic. The
+wake and cascade both begin immediately; the 300 ms Codebase timing applies to the Find-mode map
+control entering before the SOS dome, not to emergency radio signalling.
 
-If ≥1 band was commanded, a 15 s **radiate phase** starts: `SOSRingCascade` (SoteriaDesign.swift)
+If ≥1 band was commandable when the hold completed, a 15 s **radiate phase** starts:
+`SOSRingCascade` (SoteriaDesign.swift)
 flashes the four backdrop ring bands red @ 0.24 (× 1.5 dark) in sequence, innermost first, on a
 10 s loop with 0.9 s per-band stagger (peak at 7 %, gone by 20 %, ease-out). The 15 s cutoff lands
 exactly after the second wave's flashes fade, so the unmount is invisible. Reduce Motion swaps the

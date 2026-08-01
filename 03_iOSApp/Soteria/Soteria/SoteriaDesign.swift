@@ -20,6 +20,29 @@ enum SoteriaDesign {
     static let pagePadding: CGFloat = 14
 }
 
+/// Stable layout metrics for icon-only toolbar controls. A common square keeps
+/// every trailing control on one visual centerline; publishing both text
+/// baselines at that center also prevents an SF Symbol or ProgressView from
+/// changing the row's baseline when the share control enters its busy state.
+struct SoteriaToolbarIconLabel<Content: View>: View {
+    private let content: Content
+
+    init(@ViewBuilder content: () -> Content) {
+        self.content = content()
+    }
+
+    var body: some View {
+        content
+            .frame(width: 20, height: 20, alignment: .center)
+            .alignmentGuide(.firstTextBaseline) { dimensions in
+                dimensions[VerticalAlignment.center]
+            }
+            .alignmentGuide(.lastTextBaseline) { dimensions in
+                dimensions[VerticalAlignment.center]
+            }
+    }
+}
+
 private struct SoteriaGlassCard: ViewModifier {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     let radius: CGFloat
@@ -199,16 +222,22 @@ struct SoteriaBackdrop: View {
     }
 
     private var legacyGradient: some View {
-        LinearGradient(
-            colors: [
-                Color(.systemGroupedBackground),
-                SoteriaDesign.normal.opacity(0.08),
-                SoteriaDesign.mesh.opacity(0.06),
-                Color(.systemGroupedBackground)
-            ],
-            startPoint: .topLeading,
-            endPoint: .bottomTrailing
-        )
+        // Keep this layer opaque. The root Find backdrop deliberately remains
+        // mounted during mode transitions; a translucent map gradient would let
+        // its red dot grid and target rings show through the survey canvas.
+        ZStack {
+            Color(.systemGroupedBackground)
+            LinearGradient(
+                colors: [
+                    Color.clear,
+                    SoteriaDesign.normal.opacity(0.08),
+                    SoteriaDesign.mesh.opacity(0.06),
+                    Color.clear
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+        }
     }
 }
 

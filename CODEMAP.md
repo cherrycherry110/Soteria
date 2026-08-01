@@ -80,13 +80,26 @@ thresholds).
 
 ---
 
-## Firmware — `01_Band_nRF52/src/main.cpp`
+## Firmware — `01_Band_nRF52/src/`
 
-One file, ~1,700 lines, organized by `// ---- Title ----` banners. `tools/skeleton.sh` lists them.
-In rough order: mesh logging → LED → shared BLE contract → state machine → manufacturer payload →
-dedup cache + relay queue → LittleFS identity/SOS persistence → GATT service and callbacks →
-MAX30102 driver + beat detection → BNDI fragments → BNDN neighbour table → advertising scheduler →
-`setup()` / `loop()` / serial keys.
+`main.cpp` (~2,000 lines) is organized by `// ---- Title ----` banners; `tools/skeleton.sh` lists
+them. In rough order: mesh logging → feedback actuator → shared BLE contract → state machine → manufacturer
+payload/MAX17048 polling → dedup cache + relay queue → LittleFS identity/SOS persistence → GATT
+service and callbacks → MAX30102 driver + beat detection → BNDI fragments → BNDN neighbour table →
+advertising scheduler → `setup()` / `loop()` / serial keys.
+
+Supporting files are safety-critical, not generated:
+
+- `HRM-max17048.h` — dependency-free VERSION/VCELL/SOC decode and plausibility helpers.
+- `HRM-HeartMeasurementSchedule.h` — rollover-safe 60 s start-to-start / 10 s bounded MAX30102 window scheduler.
+- `HRM-HeartMeasurementClock.h` — monotonic full measurement-age accumulator with explicit unknown and non-wrapping saturation.
+- `HRM-LowBatteryWarning.h` — non-blocking three-pulse/ten-minute low-SOC scheduler with SOS
+  suppression, actuator arbitration, and rollover-safe host-tested deadlines.
+- `HRM-twim-timeout.h` — rollover-safe/immediate deadline arithmetic, the fake-register-tested terminal finalizer (including SUSPENDED→RESUME→STOP), and safe receive-length bounds.
+- `HRM-Wire-timeout.cpp` — complete bounded `TwoWire` override for every MAX17048/MAX30102
+  shared-bus transaction; derived from the pinned Adafruit nRF52 core source.
+- `HRM-LOCATOR-ACOUSTIC-EVIDENCE.md` — source matrix, fixed-active-buzzer decision, 4 kHz passive
+  baseline versus 1.25 kHz evaluation build, unsupported claims, and physical validation gates.
 
 ---
 
@@ -125,6 +138,8 @@ Touch one, touch all — otherwise the contract drifts silently.
 | Identity wire fields | `IdentityDraft.payload()`, `BLEScanner`'s parser, `main.cpp` `IDENTITY_MAX`, the people report |
 | SignalScale thresholds | `SignalScale.swift` **and** `BandActivityAttributes.swift` (widget target) |
 | Battery colour thresholds | `BandRow.swift` **and** `InjectBandRow.swift` |
+| Battery empty / beep threshold | both row battery-symbol switches, `HRM-LowBatteryWarning.h`, and `test_low_battery_warning_integration_guards` |
+| Feedback carrier / transducer mode | `main.cpp`, `01_Band_nRF52/platformio.ini`, `HRM-LOCATOR-ACOUSTIC-EVIDENCE.md`, source guards, and all affected PlatformIO builds |
 | Any `.swift` file | `BuildInfo.swift` — `version` and `date` (real `date "+%Y-%m-%d %H:%M"` output) |
 | `BandLocator` internals | replay-validate on **all** field logs (`AnalysisTools/multifloor_validate.py` part D must print `0.000000`) |
 | PCB schematic | edit `05_PCB/SoteriaBand/tools/gen_schematic.py` and rerun — never the `.kicad_sch` |

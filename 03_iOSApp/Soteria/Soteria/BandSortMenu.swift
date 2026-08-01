@@ -42,8 +42,10 @@ struct BandSortMenu: View {
                 }
             }
         } label: {
-            Image(systemName: "arrow.up.arrow.down")
-                .foregroundStyle(.primary)
+            SoteriaToolbarIconLabel {
+                Image(systemName: "arrow.up.arrow.down")
+                    .foregroundStyle(.primary)
+            }
         }
         .tint(.primary)
         .accessibilityLabel("Sort by \(sortOption.rawValue)")

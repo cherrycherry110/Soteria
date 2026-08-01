@@ -299,7 +299,7 @@ enum SessionReport {
             s = "no reading — no skin contact or signal too weak at that moment (this does **not** mean no pulse)"
         }
         if let beat = band.lastBeatTime {
-            s += " · last detected heartbeat \(duration(from: beat, to: now)) ago (\(time.string(from: beat)))"
+            s += " · last HR measurement \(duration(from: beat, to: now)) ago (\(time.string(from: beat)))"
         }
         return s
     }

@@ -44,8 +44,8 @@ struct DiscoveredBand: Identifiable, Codable {
     var isEmergency: Bool
     var bpm: Int                // 1..254 = reading, 0 = waiting / stale, 255 = sensor malfunction
     var bpmUpdatedAt: Date?     // when bpm was last refreshed with a real (1..254) reading
-    var lastBeatTime: Date?     // wall-clock estimate of the band's last beat; lets us
-                                // count up indefinitely even after the band's 254 s byte saturates
+    var lastBeatTime: Date?     // compatibility field name: wall-clock estimate of the last
+                                // completed HR measurement; the 23-byte packet restores full age
     var lastReceivedBpm: Int    // RAW BPM byte from the most recent adv packet
                                 // (0 / 1..254 / 255), frozen in place when the
                                 // band goes unreachable.

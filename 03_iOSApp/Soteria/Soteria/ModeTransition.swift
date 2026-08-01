@@ -228,9 +228,9 @@ extension View {
 
     /// Find's bottom controls (SOS dome + map switch) enter last, rising
     /// from below the screen edge. On exit they ride the outgoing surface —
-    /// this wrapper only ever animates entrances. The map switch passes a
-    /// later delay (dome + 250 ms, v1.14 user request) so the two don't fly
-    /// in as one block; the dome keeps the default 0.88 s.
+    /// this wrapper only ever animates entrances. The map switch passes an
+    /// earlier delay (dome - 300 ms, Codebase improvement 8) so it flies in
+    /// first; the dome keeps the default 0.88 s.
     func depthBottomEntrance(delay: Double = 0.88) -> some View {
         modifier(DepthEntrance(rise: 170, delay: delay, duration: 0.7))
     }

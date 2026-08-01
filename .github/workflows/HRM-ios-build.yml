@@ -37,6 +37,6 @@ jobs:
             -project Soteria.xcodeproj \
             -scheme Soteria \
             -configuration Debug \
-            -destination 'platform=iOS Simulator,name=iPhone 17,OS=26.5' \
+            -destination 'generic/platform=iOS Simulator' \
             -derivedDataPath "$RUNNER_TEMP/DerivedData" \
             CODE_SIGNING_ALLOWED=NO
