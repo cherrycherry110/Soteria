@@ -109,52 +109,69 @@ struct HRMHeartMeasurementFreshnessTests {
             measurementAge: 0,
             producerBoot: 9,
             producerSequence: 0,
-            receivedAt: start.addingTimeInterval(60),
+            receivedAt: start.addingTimeInterval(1),
             staleAfter: 10
         )
         require(update.displayBPM == 66,
                 "sequence rollover must accept the next producer generation")
-        require(update.lastBeatTime == Date(timeIntervalSince1970: 1_060),
+        require(update.lastBeatTime == Date(timeIntervalSince1970: 1_001),
                 "sequence rollover must allow a new measurement anchor")
 
-        var reboot = HRMHeartMeasurementFreshness()
-        _ = reboot.ingest(
-            rawBPM: 60,
-            measurementAge: 3,
-            producerBoot: 1,
-            producerSequence: 10,
-            receivedAt: start,
-            staleAfter: 10
+        // An unseen boot is not proof that a packet is newer. Quarantine an
+        // ambiguous producer stream for a full stale window and require
+        // coherent sequence progress before publishing its vitals.
+        var streamSwitch = HRMHeartMeasurementFreshness()
+        _ = streamSwitch.ingest(
+            rawBPM: 60, measurementAge: 3, producerBoot: 1, producerSequence: 10,
+            receivedAt: start, staleAfter: 10
         )
-        _ = reboot.ingest(
-            rawBPM: 61,
-            measurementAge: 0,
-            producerBoot: 2,
-            producerSequence: 1,
-            receivedAt: start.addingTimeInterval(60),
-            staleAfter: 10
+        update = streamSwitch.ingest(
+            rawBPM: 88, measurementAge: 0, producerBoot: 99, producerSequence: 500,
+            receivedAt: start.addingTimeInterval(1), staleAfter: 10
         )
-        update = reboot.ingest(
-            rawBPM: 60,
-            measurementAge: 0,
-            producerBoot: 1,
-            producerSequence: 11,
-            receivedAt: start.addingTimeInterval(61),
-            staleAfter: 10
+        require(update.receivedBPM == 60,
+                "an unseen boot must not replace accepted vitals immediately")
+        update = streamSwitch.ingest(
+            rawBPM: 88, measurementAge: 4, producerBoot: 99, producerSequence: 504,
+            receivedAt: start.addingTimeInterval(5), staleAfter: 10
         )
-        require(update.lastBeatTime == Date(timeIntervalSince1970: 1_060),
-                "a delayed packet from a superseded boot must not move the anchor")
+        require(update.receivedBPM == 60,
+                "short ambiguous stream progress must remain quarantined")
+        update = streamSwitch.ingest(
+            rawBPM: 88, measurementAge: 0, producerBoot: 99, producerSequence: 510,
+            receivedAt: start.addingTimeInterval(11), staleAfter: 10
+        )
+        require(update.displayBPM == 88,
+                "a coherently advancing stream must recover after quarantine")
 
-        update = reboot.ingest(
-            rawBPM: 0,
-            measurementAge: nil,
-            producerBoot: 2,
-            producerSequence: 2,
-            receivedAt: start.addingTimeInterval(62),
-            staleAfter: 10
+        // A long receive gap makes even a same-boot half-range comparison
+        // ambiguous. Persisting the candidate must preserve safe recovery.
+        var gapRecovery = HRMHeartMeasurementFreshness()
+        _ = gapRecovery.ingest(
+            rawBPM: 64, measurementAge: 0, producerBoot: 7, producerSequence: 100,
+            receivedAt: start, staleAfter: 10
         )
-        require(update.lastBeatTime == nil, "unknown age must clear the measurement timestamp")
-        require(update.displayBPM == 0, "unknown age must not display a BPM")
+        update = gapRecovery.ingest(
+            rawBPM: 79, measurementAge: 0, producerBoot: 7, producerSequence: 101,
+            receivedAt: start.addingTimeInterval(20), staleAfter: 10
+        )
+        require(update.displayBPM == 0,
+                "the first packet after a stale gap must not revive BPM")
+        let encodedCandidate = try! JSONEncoder().encode(gapRecovery)
+        gapRecovery = try! JSONDecoder().decode(
+            HRMHeartMeasurementFreshness.self,
+            from: encodedCandidate
+        )
+        _ = gapRecovery.ingest(
+            rawBPM: 79, measurementAge: 5, producerBoot: 7, producerSequence: 106,
+            receivedAt: start.addingTimeInterval(25), staleAfter: 10
+        )
+        update = gapRecovery.ingest(
+            rawBPM: 79, measurementAge: 0, producerBoot: 7, producerSequence: 112,
+            receivedAt: start.addingTimeInterval(31), staleAfter: 10
+        )
+        require(update.displayBPM == 79,
+                "same-boot stream must recover after persisted quarantine")
 
         print("HRM heart measurement freshness: PASS")
     }

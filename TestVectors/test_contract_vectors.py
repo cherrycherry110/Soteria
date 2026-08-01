@@ -907,6 +907,18 @@ def test_hr_minute_duty_cycle_and_measurement_age_guards():
         "unreachable rows must keep the last-measurement clock running in every sensor state")
 
 
+def test_inactive_state_advances_life_generation_before_clearing_bpm():
+    """A semantic BPM clear must never reuse the ACTIVE packet generation."""
+    firmware = (HERE.parent / "01_Band_nRF52" / "src" / "main.cpp").read_text()
+    apply_state = firmware[firmware.index("static void apply_state()") :]
+    apply_state = apply_state[: apply_state.index("// ---- GATT callbacks")]
+
+    advance = apply_state.index("life_generation_advance();")
+    clear = apply_state.index("hr_publish_inactive();")
+    advertise = apply_state.index("start_adv_with(mfr_data, MFR_LEN);")
+    assert advance < clear < advertise
+
+
 # --- standalone runner ----------------------------------------------------------
 
 if __name__ == "__main__":
@@ -924,6 +936,7 @@ if __name__ == "__main__":
         test_shared_i2c_fault_containment_guards,
         test_find_mode_map_control_enters_300ms_before_sos_dome,
         test_hr_minute_duty_cycle_and_measurement_age_guards,
+        test_inactive_state_advances_life_generation_before_clearing_bpm,
         test_mesh_sniff_decode,
         test_mesh_sniff_long_classify,
     ]
