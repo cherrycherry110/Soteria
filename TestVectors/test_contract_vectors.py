@@ -879,8 +879,8 @@ def test_hr_minute_duty_cycle_and_measurement_age_guards():
     assert "let delta = sequence &- other.sequence" in freshness
     assert "delta < 0x8000" in freshness
     assert "delta < 0x80" in freshness
-    assert "legacyCounter: parsed.legacyCounter" in scanner
-    assert "data.count >= 12 && data.count < 18" in scanner
+    assert "livenessCounter: parsed.livenessCounter" in scanner
+    assert "let livenessCounter: UInt8? = data.count >= 12 ? data[9] : nil" in scanner
     assert "lastBeatTime = min(existing, candidate)" in freshness
     assert "displayBPM = 0" in freshness
     assert "band.bpmUpdatedAt = now\n" not in scanner
@@ -924,7 +924,7 @@ def test_inactive_state_advances_life_generation_before_clearing_bpm():
     tick_end = firmware.index("// ---- Serial control", tick_start)
     tick = firmware[tick_start:tick_end]
     assert "band_state != BAND_ACTIVE" in tick
-    assert "life_generation_advance();" in tick
+    assert "life_generation_advance();" not in tick
     assert "start_adv_with(mfr_data, MFR_LEN);" in tick
 
 

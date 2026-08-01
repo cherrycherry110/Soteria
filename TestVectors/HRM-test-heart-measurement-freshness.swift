@@ -226,10 +226,12 @@ struct HRMHeartMeasurementFreshnessTests {
         var inactiveRecovery = HRMHeartMeasurementFreshness()
         _ = inactiveRecovery.ingest(
             rawBPM: 255, measurementAge: nil, producerBoot: 4, producerSequence: 20,
+            livenessCounter: 1,
             receivedAt: start, staleAfter: 10
         )
         update = inactiveRecovery.ingest(
             rawBPM: 0, measurementAge: nil, producerBoot: 4, producerSequence: 21,
+            livenessCounter: 2,
             receivedAt: start.addingTimeInterval(20), staleAfter: 10
         )
         require(update.displayBPM == 0,
@@ -237,11 +239,12 @@ struct HRMHeartMeasurementFreshnessTests {
         require(update.receivedBPM == 255,
                 "the first inactive packet after a gap must remain quarantined")
         update = inactiveRecovery.ingest(
-            rawBPM: 0, measurementAge: nil, producerBoot: 4, producerSequence: 22,
+            rawBPM: 0, measurementAge: nil, producerBoot: 4, producerSequence: 21,
+            livenessCounter: 3,
             receivedAt: start.addingTimeInterval(31), staleAfter: 10
         )
         require(update.receivedBPM == 0 && update.displayBPM == 0,
-                "periodic inactive generations must confirm genuine BPM zero")
+                "periodic inactive liveness must confirm the newer zero generation")
 
         // Background delivery can be sparse. A forward candidate packet that
         // spans the whole stale window remains proof of a live producer even if
@@ -268,13 +271,13 @@ struct HRMHeartMeasurementFreshnessTests {
         var legacy = HRMHeartMeasurementFreshness()
         update = legacy.ingest(
             rawBPM: 70, measurementAge: 10,
-            producerBoot: nil, producerSequence: nil, legacyCounter: 10,
+            producerBoot: nil, producerSequence: nil, livenessCounter: 10,
             receivedAt: start, staleAfter: 10
         )
         require(update.displayBPM == 0, "legacy age at the stale boundary must be hidden")
         update = legacy.ingest(
             rawBPM: 70, measurementAge: 9,
-            producerBoot: nil, producerSequence: nil, legacyCounter: 9,
+            producerBoot: nil, producerSequence: nil, livenessCounter: 9,
             receivedAt: start.addingTimeInterval(1), staleAfter: 10
         )
         require(update.lastBeatTime == Date(timeIntervalSince1970: 990)
@@ -282,7 +285,7 @@ struct HRMHeartMeasurementFreshnessTests {
                 "an out-of-order legacy packet must not revive stale BPM")
         update = legacy.ingest(
             rawBPM: 71, measurementAge: 0,
-            producerBoot: nil, producerSequence: nil, legacyCounter: 11,
+            producerBoot: nil, producerSequence: nil, livenessCounter: 11,
             receivedAt: start.addingTimeInterval(2), staleAfter: 10
         )
         require(update.displayBPM == 71,
@@ -291,12 +294,12 @@ struct HRMHeartMeasurementFreshnessTests {
         var legacyRollover = HRMHeartMeasurementFreshness()
         _ = legacyRollover.ingest(
             rawBPM: 62, measurementAge: 1,
-            producerBoot: nil, producerSequence: nil, legacyCounter: 255,
+            producerBoot: nil, producerSequence: nil, livenessCounter: 255,
             receivedAt: start, staleAfter: 10
         )
         update = legacyRollover.ingest(
             rawBPM: 63, measurementAge: 0,
-            producerBoot: nil, producerSequence: nil, legacyCounter: 0,
+            producerBoot: nil, producerSequence: nil, livenessCounter: 0,
             receivedAt: start.addingTimeInterval(1), staleAfter: 10
         )
         require(update.displayBPM == 63,
