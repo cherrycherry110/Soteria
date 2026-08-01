@@ -77,12 +77,13 @@ claim protection against deliberate long-duration RF recording/replay.
 Backward-compatible restore now treats snapshots that predate persisted heart-freshness state as
 untrusted: a recent row-reception timestamp alone cannot retain BPM without a separately fresh BPM
 update timestamp. Modern and legacy restored rows are normalized before publication. Heart
-timestamps from the future after a wall-clock rollback fail closed rather than appearing fresh;
-any persisted candidate with a future progress timestamp is rebased to the first coherent
+timestamps from the future after a wall-clock rollback fail closed and are invalidated so they
+cannot revive when wall time later catches up; any persisted candidate with a future progress
+timestamp is rebased to the first coherent
 post-rollback observation and must complete the normal two-forward-observation, 10-second
 quarantine before vitals can reappear.
 
-The current candidate self-identifies as `BETA 1.15.9`.
+The current candidate self-identifies as `BETA 1.16.0`.
 
 ## Deliberately unchanged by the 2026-07-30 battery pass
 
@@ -105,7 +106,7 @@ To avoid weakening rescue behavior, this pass does **not** change:
 
 - Host contracts: `pytest` reports 21/21 passing; the direct contract runner reports 17/17 groups and 10 vectors; all eight strict C++ helper suites pass.
 - Firmware: all four supported environments build successfully — development LED, 4 kHz passive-piezo baseline, 1.25 kHz passive-piezo evaluation, and switched-DC active buzzer. These are build results, not installed acoustic or power measurements.
-- iOS: the dependency-free Swift freshness replay/quarantine test and the full Xcode 26.5 simulator build passed on source commit `e4b29d45a8317b6b212a916d0e054e497f79024e` in GitHub Actions run <https://github.com/cherrycherry110/Soteria/actions/runs/30694083396>.
+- iOS: the dependency-free Swift freshness replay/quarantine test and the full Xcode 26.5 simulator build passed on source commit `4516db5c58e83abc2e1476f830995c289ac97b7b` in GitHub Actions run <https://github.com/cherrycherry110/Soteria/actions/runs/30694494909>.
 - Cross-layer packet guards cover 12-, 19-, and 23-byte compatibility, uncapped measurement age, persisted accepted/candidate producer state, bounded natural-replay quarantine with sustained progress, inactive liveness without relay-generation churn, legacy nil-freshness migration, wall-clock rollback fail-closed recovery, stale duplicate/relaunch rejection, state-transition generation advance before wire-BPM-zero clearing, and the three-byte legacy-advertising budget margin.
 
 ### Preserved 2026-07-30 battery candidate
