@@ -46,6 +46,7 @@ struct HRMHeartMeasurementFreshnessTests {
         )
 
         var preQuarantineObject = try! JSONSerialization.jsonObject(with: encoded) as! [String: Any]
+        preQuarantineObject.removeValue(forKey: "producerSequenceBits")
         preQuarantineObject.removeValue(forKey: "lastProducerProgressAt")
         preQuarantineObject.removeValue(forKey: "candidateBoot")
         preQuarantineObject.removeValue(forKey: "candidateSequence")
@@ -200,9 +201,13 @@ struct HRMHeartMeasurementFreshnessTests {
         require(update.displayBPM == 0,
                 "the first packet after a stale gap must not revive BPM")
         let encodedCandidate = try! JSONEncoder().encode(gapRecovery)
+        var oldCandidateObject = try! JSONSerialization.jsonObject(with: encodedCandidate) as! [String: Any]
+        oldCandidateObject.removeValue(forKey: "producerSequenceBits")
+        oldCandidateObject.removeValue(forKey: "candidateSequenceBits")
+        let oldCandidateData = try! JSONSerialization.data(withJSONObject: oldCandidateObject)
         gapRecovery = try! JSONDecoder().decode(
             HRMHeartMeasurementFreshness.self,
-            from: encodedCandidate
+            from: oldCandidateData
         )
         _ = gapRecovery.ingest(
             rawBPM: 79, measurementAge: 5, producerBoot: 7, producerSequence: 106,
@@ -297,7 +302,13 @@ struct HRMHeartMeasurementFreshnessTests {
         require(update.displayBPM == 63,
                 "legacy counter rollover must accept the next producer generation")
 
-        let restoredPresentation = state.presentation(
+        var stalePresentation = HRMHeartMeasurementFreshness()
+        _ = stalePresentation.ingest(
+            rawBPM: 74, measurementAge: 0,
+            producerBoot: 8, producerSequence: 1,
+            receivedAt: start, staleAfter: 10
+        )
+        let restoredPresentation = stalePresentation.presentation(
             at: start.addingTimeInterval(20), staleAfter: 10
         )
         require(restoredPresentation.displayBPM == 0,

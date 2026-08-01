@@ -876,9 +876,11 @@ def test_hr_minute_duty_cycle_and_measurement_age_guards():
     assert "producerSequence: parsed.producerSequence" in scanner
     assert "let producerBoot: UInt8? = data.count >= 18 ? data[15] : nil" in scanner
     assert "UInt16(data[16]) | (UInt16(data[17]) << 8)" in scanner
-    assert "let delta = sequence &- currentSequence" in freshness
-    assert "guard delta != 0 else { return false }" in freshness
-    assert "guard delta < 0x8000 else { return false }" in freshness
+    assert "let delta = sequence &- other.sequence" in freshness
+    assert "delta < 0x8000" in freshness
+    assert "delta < 0x80" in freshness
+    assert "legacyCounter: parsed.legacyCounter" in scanner
+    assert "data.count >= 12 && data.count < 18" in scanner
     assert "lastBeatTime = min(existing, candidate)" in freshness
     assert "displayBPM = 0" in freshness
     assert "band.bpmUpdatedAt = now\n" not in scanner

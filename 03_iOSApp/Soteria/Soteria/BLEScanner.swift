@@ -330,6 +330,7 @@ final class BLEScanner: NSObject, ObservableObject {
                         measurementAge: Int?,
                         producerBoot: UInt8?,
                         producerSequence: UInt16?,
+                        legacyCounter: UInt8?,
                         battery: Int?,
                         hasIdentity: Bool) {
         let now = Date()
@@ -370,6 +371,7 @@ final class BLEScanner: NSObject, ObservableObject {
             measurementAge: measurementAge,
             producerBoot: producerBoot,
             producerSequence: producerSequence,
+            legacyCounter: legacyCounter,
             receivedAt: now,
             staleAfter: Self.bpmStaleAfter
         )
@@ -470,16 +472,17 @@ final class BLEScanner: NSObject, ObservableObject {
             }
             let canConnect = peripheralForMesh[mesh] != nil
 
-            let newBpm: Int
-            if band.bpm == bandBpmMalfunction {
-                newBpm = bandBpmMalfunction
-            } else {
-                let bpmStale: Bool = {
-                    guard let at = band.bpmUpdatedAt else { return true }
-                    return now.timeIntervalSince(at) >= Self.bpmStaleAfter
-                }()
-                newBpm = bpmStale ? 0 : band.bpm
-            }
+            let heart = band.heartFreshness?.presentation(
+                at: now, staleAfter: Self.bpmStaleAfter
+            )
+            let newBpm: Int = heart?.displayBPM ?? {
+                // Migration fallback for snapshots predating persisted heart
+                // freshness. Even a stored malfunction is not live forever.
+                guard now.timeIntervalSince(band.lastSeen) < Self.bpmStaleAfter,
+                      let at = band.bpmUpdatedAt,
+                      now.timeIntervalSince(at) < Self.bpmStaleAfter else { return 0 }
+                return band.bpm
+            }()
 
             if band.isReachable != reachable || band.isLost != lost
                 || band.bpm != newBpm || band.canConnect != canConnect {
@@ -715,6 +718,20 @@ final class BLEScanner: NSObject, ObservableObject {
                 ? Self.unreachableAfterBackground : Self.unreachableAfter)
             band.isLost = band.isReachable && elapsed >= (band.advState != 0
                 ? Self.lostAfterActive : Self.lostAfterStandby)
+            if let freshness = band.heartFreshness {
+                let heart = freshness.presentation(
+                    at: now, staleAfter: Self.bpmStaleAfter
+                )
+                band.lastReceivedBpm = heart.receivedBPM
+                band.lastBeatTime = heart.lastBeatTime
+                band.bpm = heart.displayBPM
+                band.bpmUpdatedAt = heart.bpmUpdatedAt
+            } else if elapsed >= Self.bpmStaleAfter {
+                // Migration path for a pre-freshness snapshot: stale persisted
+                // presentation is hidden before the first array publication.
+                band.bpm = 0
+                band.bpmUpdatedAt = nil
+            }
             bandsByMesh[band.id] = band
         }
         for (reporter, links) in snapshot.neighborReports
@@ -808,6 +825,7 @@ extension BLEScanner: CBCentralManagerDelegate {
                         measurementAge: parsed.measurementAge,
                         producerBoot: parsed.producerBoot,
                         producerSequence: parsed.producerSequence,
+                        legacyCounter: parsed.legacyCounter,
                         battery: parsed.battery,
                         hasIdentity: parsed.hasIdentity)
         }
@@ -832,6 +850,7 @@ extension BLEScanner: CBCentralManagerDelegate {
         let measurementAge: Int?
         let producerBoot: UInt8?
         let producerSequence: UInt16?
+        let legacyCounter: UInt8?
         let battery: Int?
         let hasIdentity: Bool
     }
@@ -864,6 +883,9 @@ extension BLEScanner: CBCentralManagerDelegate {
         let producerSequence: UInt16? = data.count >= 18
             ? UInt16(data[16]) | (UInt16(data[17]) << 8)
             : nil
+        let legacyCounter: UInt8? = data.count >= 12 && data.count < 18
+            ? data[9]
+            : nil
 
         let meshID: String
         let hops: Int
@@ -888,6 +910,7 @@ extension BLEScanner: CBCentralManagerDelegate {
             measurementAge: measurementAge,
             producerBoot: producerBoot,
             producerSequence: producerSequence,
+            legacyCounter: legacyCounter,
             battery: battery,
             hasIdentity: hasIdentity
         )

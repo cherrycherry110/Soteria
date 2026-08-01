@@ -64,10 +64,14 @@ reject as a duplicate. The one-byte boot field remains a random stream token,
 not an ordered epoch. The app therefore persists both accepted and candidate
 stream state: after a boot-token change or a stale receive gap, non-legacy
 vitals remain quarantined until the producer advances coherently for the full
-10-second display-staleness window. This policy covers the product's bounded
-natural relay/OS queueing model (`RELAY_STALE_MS` is 2 seconds); the BLE
-manufacturer-data protocol is unauthenticated and does not claim protection
-against deliberate long-duration RF recording/replay.
+10-second display-staleness window. STANDBY and INJECT advance that generation
+on their existing low-rate ticks even while BPM remains zero, so a genuine
+inactive stream can complete quarantine. Frozen 12-byte packets use their
+8-bit liveness counter with half-range rollover ordering; stale presentation is
+also recomputed before restored rows are first published. This policy covers
+the product's bounded natural relay/OS queueing model (`RELAY_STALE_MS` is 2
+seconds); the BLE manufacturer-data protocol is unauthenticated and does not
+claim protection against deliberate long-duration RF recording/replay.
 
 ## Deliberately unchanged by the 2026-07-30 battery pass
 
@@ -88,7 +92,7 @@ To avoid weakening rescue behavior, this pass does **not** change:
 
 ### Current Codebase 7–10 source candidate
 
-- Host contracts: `pytest` reports 20/20 passing; the direct contract runner reports 16/16 groups and 10 vectors; all eight strict C++ helper suites pass.
+- Host contracts: `pytest` reports 21/21 passing; the direct contract runner reports 17/17 groups and 10 vectors; all eight strict C++ helper suites pass.
 - Firmware: all four supported environments build successfully — development LED, 4 kHz passive-piezo baseline, 1.25 kHz passive-piezo evaluation, and switched-DC active buzzer. These are build results, not installed acoustic or power measurements.
 - iOS: the dependency-free Swift freshness replay/quarantine test and the full Xcode 26.5 simulator build passed on code commit `9199087` in GitHub Actions run <https://github.com/cherrycherry110/Soteria/actions/runs/30691701919>.
 - Cross-layer packet guards cover 12-, 19-, and 23-byte compatibility, uncapped measurement age, persisted accepted/candidate producer state, bounded natural-replay quarantine, stale duplicate rejection, state-transition generation advance before wire-BPM-zero clearing, and the three-byte legacy-advertising budget margin.

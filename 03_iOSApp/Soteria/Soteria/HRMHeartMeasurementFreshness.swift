@@ -21,14 +21,17 @@ struct HRMHeartMeasurementFreshness: Codable, Equatable {
     private(set) var lastBeatTime: Date?
     private var producerBoot: UInt8?
     private var producerSequence: UInt16?
+    // 16 = boot-id + uint16 mesh generation; 8 = the frozen 12-byte
+    // advertisement's one-byte liveness counter. Optional fields preserve
+    // synthesized Codable compatibility with older persisted snapshots.
+    private var producerSequenceBits: UInt8?
     private var measurementAgeAtReceipt: Int?
     private var receivedBPM: Int?
-    // A serial-number comparison is trustworthy only while producer progress
-    // remains recent. These optional fields preserve Codable compatibility
-    // with snapshots written before stream quarantine existed.
     private var lastProducerProgressAt: Date?
+
     private var candidateBoot: UInt8?
     private var candidateSequence: UInt16?
+    private var candidateSequenceBits: UInt8?
     private var candidateStartedAt: Date?
     private var candidateLastProgressAt: Date?
 
@@ -36,11 +39,13 @@ struct HRMHeartMeasurementFreshness: Codable, Equatable {
         self.lastBeatTime = lastBeatTime
         producerBoot = nil
         producerSequence = nil
+        producerSequenceBits = nil
         measurementAgeAtReceipt = nil
         receivedBPM = nil
         lastProducerProgressAt = nil
         candidateBoot = nil
         candidateSequence = nil
+        candidateSequenceBits = nil
         candidateStartedAt = nil
         candidateLastProgressAt = nil
     }
@@ -50,6 +55,7 @@ struct HRMHeartMeasurementFreshness: Codable, Equatable {
         measurementAge: Int?,
         producerBoot: UInt8?,
         producerSequence: UInt16?,
+        legacyCounter: UInt8? = nil,
         receivedAt: Date,
         staleAfter: TimeInterval
     ) -> HRMHeartMeasurementUpdate {
@@ -57,29 +63,46 @@ struct HRMHeartMeasurementFreshness: Codable, Equatable {
             measurementAge: measurementAge,
             producerBoot: producerBoot,
             producerSequence: producerSequence,
+            legacyCounter: legacyCounter,
             receivedAt: receivedAt,
             staleAfter: staleAfter
         )
         if accepted || receivedBPM == nil {
             receivedBPM = rawBPM
         }
+        return presentation(at: receivedAt, staleAfter: staleAfter)
+    }
 
-        let effectiveBPM = receivedBPM ?? rawBPM
+    /// Re-renders persisted heart state against the current wall clock without
+    /// accepting a radio packet. Restore calls this before publishing a row so a
+    /// stale BPM cannot flash during the first reachability-loop interval.
+    func presentation(
+        at receivedAt: Date,
+        staleAfter: TimeInterval
+    ) -> HRMHeartMeasurementUpdate {
+        let effectiveBPM = receivedBPM ?? 0
         let displayBPM: Int
         let updatedAt: Date?
         switch effectiveBPM {
         case 255:
-            displayBPM = 255
+            // A malfunction is live only while the producer is demonstrably
+            // progressing. Static duplicates and restored stale state must not
+            // keep a superseded fault visible forever.
+            let producerIsFresh = lastProducerProgressAt.map {
+                Self.clampedElapsed(from: $0, to: receivedAt) < staleAfter
+            } ?? false
+            displayBPM = producerIsFresh ? 255 : 0
             updatedAt = nil
         case 1...254:
-            let fresh = lastBeatTime.map {
-                max(0, receivedAt.timeIntervalSince($0)) < staleAfter
+            let measurementIsFresh = lastBeatTime.map {
+                Self.clampedElapsed(from: $0, to: receivedAt) < staleAfter
             } ?? false
-            displayBPM = fresh ? effectiveBPM : 0
+            displayBPM = measurementIsFresh ? effectiveBPM : 0
             updatedAt = lastBeatTime
         default:
             // Zero means waiting/no reading now. Clear a previously visible BPM
-            // immediately while retaining the historical measurement timestamp.
+            // immediately while retaining the historical measurement timestamp
+            // whenever the accepted packet still supplies one.
             displayBPM = 0
             updatedAt = lastBeatTime
         }
@@ -97,113 +120,163 @@ struct HRMHeartMeasurementFreshness: Codable, Equatable {
     /// same-stream packets after a stale receive gap must prove liveness first.
     private mutating func observe(
         measurementAge: Int?,
-        producerBoot: UInt8?,
-        producerSequence: UInt16?,
+        producerBoot newBoot: UInt8?,
+        producerSequence newSequence: UInt16?,
+        legacyCounter: UInt8?,
         receivedAt: Date,
         staleAfter: TimeInterval
     ) -> Bool {
-        guard let boot = producerBoot, let sequence = producerSequence else {
-            self.producerBoot = nil
-            self.producerSequence = nil
-            lastProducerProgressAt = nil
+        let packet: PacketCursor?
+        if let newBoot, let newSequence {
+            packet = PacketCursor(boot: newBoot, sequence: newSequence, bits: 16)
+        } else if let legacyCounter {
+            packet = PacketCursor(boot: nil, sequence: UInt16(legacyCounter), bits: 8)
+        } else {
+            packet = nil
+        }
+
+        guard let packet else {
+            // Unsequenced 9–11-byte packets predate the frozen 12-byte format.
+            // They may initialize an empty row, but must never downgrade a
+            // persisted ordered stream and make delayed packets fresh again.
+            guard currentCursor == nil else { return false }
+            observeUnsequencedLegacy(measurementAge: measurementAge, receivedAt: receivedAt)
+            lastProducerProgressAt = receivedAt
             clearCandidate()
-            observeLegacy(measurementAge: measurementAge, receivedAt: receivedAt)
             return true
         }
 
-        guard let currentBoot = self.producerBoot,
-              let currentSequence = self.producerSequence else {
-            self.producerBoot = boot
-            self.producerSequence = sequence
-            lastProducerProgressAt = receivedAt
-            clearCandidate()
-            applyAcceptedAge(measurementAge, receivedAt: receivedAt, streamIsNew: false)
+        guard let current = currentCursor else {
+            accept(
+                packet,
+                measurementAge: measurementAge,
+                receivedAt: receivedAt,
+                streamIsNew: true
+            )
             return true
         }
 
         let progressAge = lastProducerProgressAt.map {
-            receivedAt.timeIntervalSince($0)
-        }
-        let currentStreamIsTrusted = boot == currentBoot
-            && progressAge.map { $0 >= 0 && $0 < staleAfter } == true
-
-        if currentStreamIsTrusted {
-            let delta = sequence &- currentSequence
-            guard delta != 0 else { return false }
-            guard delta < 0x8000 else { return false }
-
-            self.producerSequence = sequence
-            lastProducerProgressAt = receivedAt
-            clearCandidate()
-            applyAcceptedAge(measurementAge, receivedAt: receivedAt, streamIsNew: false)
+            Self.clampedElapsed(from: $0, to: receivedAt)
+        } ?? .infinity
+        if packet.isSameStream(as: current), progressAge < staleAfter {
+            // Duplicates and backwards half-range packets are ignored and cannot
+            // refresh the producer clock or start a competing candidate.
+            guard packet.isStrictlyNewer(than: current) else { return false }
+            accept(
+                packet,
+                measurementAge: measurementAge,
+                receivedAt: receivedAt,
+                streamIsNew: false
+            )
             return true
         }
 
-        guard confirmAmbiguousStream(
-            boot: boot,
-            sequence: sequence,
+        return confirmAmbiguousStream(
+            packet,
+            measurementAge: measurementAge,
             receivedAt: receivedAt,
             staleAfter: staleAfter
-        ) else { return false }
+        )
+    }
 
-        applyAcceptedAge(measurementAge, receivedAt: receivedAt, streamIsNew: true)
+    /// Natural relay/OS replay is bounded to seconds. Requiring producer progress
+    /// spanning the full display-staleness window prevents those packets from
+    /// reviving old vitals. Deliberate long-duration radio replay is outside this
+    /// non-cryptographic telemetry protocol's threat model. Intermediate delivery
+    /// gaps are intentionally unbounded because iOS may coalesce background BLE.
+    private mutating func confirmAmbiguousStream(
+        _ packet: PacketCursor,
+        measurementAge: Int?,
+        receivedAt: Date,
+        staleAfter: TimeInterval
+    ) -> Bool {
+        guard let candidate = candidateCursor,
+              packet.isSameStream(as: candidate),
+              let startedAt = candidateStartedAt,
+              let previousProgressAt = candidateLastProgressAt else {
+            startCandidate(packet, receivedAt: receivedAt)
+            return false
+        }
+
+        let progressGap = receivedAt.timeIntervalSince(previousProgressAt)
+        guard progressGap >= 0 else { return false }
+        guard packet.isStrictlyNewer(than: candidate) else {
+            // A duplicate must not restart quarantine. A backwards half-range
+            // jump can be a genuine stream that advanced beyond a persisted
+            // 8/16-bit cursor during a long suspension; rebase and demand a new
+            // full window instead of wedging forever.
+            if packet.sequence != candidate.sequence {
+                startCandidate(packet, receivedAt: receivedAt)
+            }
+            return false
+        }
+
+        candidateSequence = packet.sequence
+        candidateLastProgressAt = receivedAt
+        guard Self.clampedElapsed(from: startedAt, to: receivedAt) >= staleAfter else {
+            return false
+        }
+
+        accept(
+            packet,
+            measurementAge: measurementAge,
+            receivedAt: receivedAt,
+            streamIsNew: true
+        )
         return true
+    }
+
+    private mutating func accept(
+        _ packet: PacketCursor,
+        measurementAge: Int?,
+        receivedAt: Date,
+        streamIsNew: Bool
+    ) {
+        producerBoot = packet.boot
+        producerSequence = packet.sequence
+        producerSequenceBits = packet.bits
+        lastProducerProgressAt = receivedAt
+        clearCandidate()
+        applyAcceptedAge(
+            measurementAge,
+            receivedAt: receivedAt,
+            streamIsNew: streamIsNew
+        )
+    }
+
+    private mutating func startCandidate(_ packet: PacketCursor, receivedAt: Date) {
+        candidateBoot = packet.boot
+        candidateSequence = packet.sequence
+        candidateSequenceBits = packet.bits
+        candidateStartedAt = receivedAt
+        candidateLastProgressAt = receivedAt
     }
 
     private mutating func clearCandidate() {
         candidateBoot = nil
         candidateSequence = nil
+        candidateSequenceBits = nil
         candidateStartedAt = nil
         candidateLastProgressAt = nil
     }
 
-    /// Natural relay/OS replay is bounded to seconds. Requiring coherent
-    /// producer progress for the full display-staleness window prevents those
-    /// packets from reviving old vitals. Deliberate long-duration radio replay
-    /// is outside this non-cryptographic telemetry protocol's threat model.
-    private mutating func confirmAmbiguousStream(
-        boot: UInt8,
-        sequence: UInt16,
-        receivedAt: Date,
-        staleAfter: TimeInterval
-    ) -> Bool {
-        guard candidateBoot == boot,
-              let previousSequence = candidateSequence,
-              let startedAt = candidateStartedAt,
-              let previousProgressAt = candidateLastProgressAt else {
-            candidateBoot = boot
-            candidateSequence = sequence
-            candidateStartedAt = receivedAt
-            candidateLastProgressAt = receivedAt
-            return false
-        }
-
-        let delta = sequence &- previousSequence
-        guard delta != 0, delta < 0x8000 else { return false }
-
-        let progressGap = receivedAt.timeIntervalSince(previousProgressAt)
-        guard progressGap >= 0 else { return false }
-        guard progressGap <= staleAfter else {
-            candidateSequence = sequence
-            candidateStartedAt = receivedAt
-            candidateLastProgressAt = receivedAt
-            return false
-        }
-
-        candidateSequence = sequence
-        candidateLastProgressAt = receivedAt
-        guard receivedAt.timeIntervalSince(startedAt) >= staleAfter else {
-            return false
-        }
-
-        self.producerBoot = boot
-        self.producerSequence = sequence
-        lastProducerProgressAt = receivedAt
-        clearCandidate()
-        return true
+    private var currentCursor: PacketCursor? {
+        guard let producerSequence else { return nil }
+        let bits = producerSequenceBits ?? (producerBoot == nil ? 8 : 16)
+        return PacketCursor(boot: producerBoot, sequence: producerSequence, bits: bits)
     }
 
-    private mutating func observeLegacy(measurementAge: Int?, receivedAt: Date) {
+    private var candidateCursor: PacketCursor? {
+        guard let candidateSequence else { return nil }
+        let bits = candidateSequenceBits ?? (candidateBoot == nil ? 8 : 16)
+        return PacketCursor(boot: candidateBoot, sequence: candidateSequence, bits: bits)
+    }
+
+    private mutating func observeUnsequencedLegacy(
+        measurementAge: Int?,
+        receivedAt: Date
+    ) {
         guard let age = measurementAge else {
             lastBeatTime = nil
             measurementAgeAtReceipt = nil
@@ -248,6 +321,31 @@ struct HRMHeartMeasurementFreshness: Codable, Equatable {
             lastBeatTime = min(existing, candidate)
         } else {
             lastBeatTime = candidate
+        }
+    }
+
+    private static func clampedElapsed(from earlier: Date, to later: Date) -> TimeInterval {
+        max(0, later.timeIntervalSince(earlier))
+    }
+
+    private struct PacketCursor {
+        let boot: UInt8?
+        let sequence: UInt16
+        let bits: UInt8
+
+        func isSameStream(as other: PacketCursor) -> Bool {
+            bits == other.bits && (bits == 8 || boot == other.boot)
+        }
+
+        func isStrictlyNewer(than other: PacketCursor) -> Bool {
+            guard isSameStream(as: other) else { return false }
+            if bits == 8 {
+                let delta = UInt8(truncatingIfNeeded: sequence)
+                    &- UInt8(truncatingIfNeeded: other.sequence)
+                return delta != 0 && delta < 0x80
+            }
+            let delta = sequence &- other.sequence
+            return delta != 0 && delta < 0x8000
         }
     }
 }

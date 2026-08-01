@@ -1966,6 +1966,16 @@ static void tick()
             (uint8_t)((measurement_age_s >> (8U * i)) & 0xFFU);
     }
 
+    // STANDBY and INJECT intentionally publish a static BPM 0, but their packet
+    // generation must still prove producer liveness after an app relaunch or a
+    // stale receive gap. Advance on the existing low-rate tick (10 s in STANDBY,
+    // 1 s in INJECT) and refresh only when advertising is not connection-paused.
+    // ACTIVE already advances/rebuilds from its one-second heart scheduler.
+    if (band_state != BAND_ACTIVE) {
+        life_generation_advance();
+        if (!Bluefruit.connected() && !relaying) start_adv_with(mfr_data, MFR_LEN);
+    }
+
     char buf[16];
     int n = snprintf(buf, sizeof(buf), "#%lu", (unsigned long)counter32);
     if (n < 0) n = 0;
