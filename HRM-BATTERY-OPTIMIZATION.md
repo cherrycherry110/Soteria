@@ -58,6 +58,17 @@ QuickStart/reset behavior, charge settings, `CMD_BLINK`, or the approved 50 ms O
 10,000 ms Find Me window. Firmware current reduction and acoustic/phone behavior remain physical
 validation gates until measured on the current candidate.
 
+The producer sequence now advances before every state-transition advertisement,
+so ACTIVE BPM `N` → STANDBY/INJECT BPM `0` cannot reuse a generation the app must
+reject as a duplicate. The one-byte boot field remains a random stream token,
+not an ordered epoch. The app therefore persists both accepted and candidate
+stream state: after a boot-token change or a stale receive gap, non-legacy
+vitals remain quarantined until the producer advances coherently for the full
+10-second display-staleness window. This policy covers the product's bounded
+natural relay/OS queueing model (`RELAY_STALE_MS` is 2 seconds); the BLE
+manufacturer-data protocol is unauthenticated and does not claim protection
+against deliberate long-duration RF recording/replay.
+
 ## Deliberately unchanged by the 2026-07-30 battery pass
 
 To avoid weakening rescue behavior, this pass does **not** change:
@@ -77,10 +88,10 @@ To avoid weakening rescue behavior, this pass does **not** change:
 
 ### Current Codebase 7–10 source candidate
 
-- Host contracts: `pytest` reports 19/19 passing; the direct contract runner reports 15/15 groups and 10 vectors; all eight strict C++ helper suites pass.
+- Host contracts: `pytest` reports 20/20 passing; the direct contract runner reports 16/16 groups and 10 vectors; all eight strict C++ helper suites pass.
 - Firmware: all four supported environments build successfully — development LED, 4 kHz passive-piezo baseline, 1.25 kHz passive-piezo evaluation, and switched-DC active buzzer. These are build results, not installed acoustic or power measurements.
-- iOS: the dependency-free Swift freshness replay test and the full Xcode 26.5 simulator build passed on code commit `c3b2233` in GitHub Actions run <https://github.com/cherrycherry110/Soteria/actions/runs/30690491035>.
-- Cross-layer packet guards cover 12-, 19-, and 23-byte compatibility, uncapped measurement age, persistent producer generation, stale duplicate rejection, immediate wire-BPM-zero clearing, and the three-byte legacy-advertising budget margin.
+- iOS: the dependency-free Swift freshness replay/quarantine test and the full Xcode 26.5 simulator build passed on code commit `9199087` in GitHub Actions run <https://github.com/cherrycherry110/Soteria/actions/runs/30691701919>.
+- Cross-layer packet guards cover 12-, 19-, and 23-byte compatibility, uncapped measurement age, persisted accepted/candidate producer state, bounded natural-replay quarantine, stale duplicate rejection, state-transition generation advance before wire-BPM-zero clearing, and the three-byte legacy-advertising budget margin.
 
 ### Preserved 2026-07-30 battery candidate
 

@@ -9,8 +9,11 @@ test instead of surfacing as a garbled fleet.
 `HRM-test-heart-measurement-freshness.swift` compiles together with the app's
 dependency-free freshness state machine on the macOS CI runner. It verifies
 that duplicate and out-of-order BLE generations cannot revive stale BPM,
-sequence rollover remains forward progress, a genuine age reset is accepted,
-and wire BPM `0` clears a visible reading immediately.
+trusted-stream sequence rollover remains forward progress, ambiguous boot or
+post-gap streams must demonstrate coherent progress for one full stale window,
+candidate state survives relaunch, old Codable snapshots still decode, a
+genuine age reset is accepted, and wire BPM `0` clears a visible reading only
+when its producer generation is newer.
 
 - **`ble_contract_vectors.json`** — golden packets, one per interesting case (all three magics,
   legacy 12-byte, current 23-byte full measurement age including an hours-old relayed value,
@@ -42,6 +45,8 @@ and wire BPM `0` clears a visible reading immediately.
   fault propagation and backoff. The feedback guards preserve the exact Find Me envelope, switched
   DC for the active buzzer, the 4 kHz passive-piezo baseline, and the reproducible 1.25 kHz
   evaluation-only build.
+  A producer-integration guard also requires every firmware state transition to
+  advance the life-packet generation before clearing BPM outside ACTIVE.
 
 - **`HRM-test-max17048.cpp`** — dependency-free host tests for the firmware's shared MAX17048
   decoding helpers:
