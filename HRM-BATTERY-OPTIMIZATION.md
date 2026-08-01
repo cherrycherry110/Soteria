@@ -47,7 +47,7 @@ Local belt-and-suspenders records of the original index/worktree distinction are
 
 Build metadata for that pass was `BETA 1.14.5`.
 
-## Later Codebase 7–9 changes (2026-08-01)
+## Later Codebase 7–10 changes (2026-08-01)
 
 These are a new, unmeasured candidate rather than evidence about the preserved/flashed battery
 baseline below. ACTIVE now duty-cycles MAX30102 in a bounded immediate/60-second schedule; the BLE
@@ -74,6 +74,16 @@ the product's bounded natural relay/OS queueing model (`RELAY_STALE_MS` is 2
 seconds); the BLE manufacturer-data protocol is unauthenticated and does not
 claim protection against deliberate long-duration RF recording/replay.
 
+Backward-compatible restore now treats snapshots that predate persisted heart-freshness state as
+untrusted: a recent row-reception timestamp alone cannot retain BPM without a separately fresh BPM
+update timestamp. Modern and legacy restored rows are normalized before publication. Heart
+timestamps from the future after a wall-clock rollback fail closed rather than appearing fresh;
+any persisted candidate with a future progress timestamp is rebased to the first coherent
+post-rollback observation and must complete the normal two-forward-observation, 10-second
+quarantine before vitals can reappear.
+
+The current candidate self-identifies as `BETA 1.15.9`.
+
 ## Deliberately unchanged by the 2026-07-30 battery pass
 
 To avoid weakening rescue behavior, this pass does **not** change:
@@ -95,8 +105,8 @@ To avoid weakening rescue behavior, this pass does **not** change:
 
 - Host contracts: `pytest` reports 21/21 passing; the direct contract runner reports 17/17 groups and 10 vectors; all eight strict C++ helper suites pass.
 - Firmware: all four supported environments build successfully — development LED, 4 kHz passive-piezo baseline, 1.25 kHz passive-piezo evaluation, and switched-DC active buzzer. These are build results, not installed acoustic or power measurements.
-- iOS: the dependency-free Swift freshness replay/quarantine test and the full Xcode 26.5 simulator build passed on source commit `02acc72` in GitHub Actions run <https://github.com/cherrycherry110/Soteria/actions/runs/30693263157>.
-- Cross-layer packet guards cover 12-, 19-, and 23-byte compatibility, uncapped measurement age, persisted accepted/candidate producer state, bounded natural-replay quarantine with sustained progress, inactive liveness without relay-generation churn, stale duplicate/relaunch rejection, state-transition generation advance before wire-BPM-zero clearing, and the three-byte legacy-advertising budget margin.
+- iOS: the dependency-free Swift freshness replay/quarantine test and the full Xcode 26.5 simulator build passed on source commit `e4b29d45a8317b6b212a916d0e054e497f79024e` in GitHub Actions run <https://github.com/cherrycherry110/Soteria/actions/runs/30694083396>.
+- Cross-layer packet guards cover 12-, 19-, and 23-byte compatibility, uncapped measurement age, persisted accepted/candidate producer state, bounded natural-replay quarantine with sustained progress, inactive liveness without relay-generation churn, legacy nil-freshness migration, wall-clock rollback fail-closed recovery, stale duplicate/relaunch rejection, state-transition generation advance before wire-BPM-zero clearing, and the three-byte legacy-advertising budget margin.
 
 ### Preserved 2026-07-30 battery candidate
 
@@ -115,6 +125,12 @@ PlatformIO's generated ZIP embeds packaging metadata, so verify the preserved ZI
 ## Independent review reconciliation
 
 Independent review rejected the earlier candidate because the pinned framework still busy-waited indefinitely after START; the SDA/SCL-high preflight did not bound that path. Follow-up review also found oversized controller/secondary receives could violate the ring buffer's sentinel slot, recovery re-enabled TWIM before reconnecting its pins, line-low preflight bypassed recoverable bus-clear clocks, and a zero HR retry sentinel stopped meaning “immediate” after 24.85 days of uptime. A later terminal-event review found two additional release blockers: final-byte DNACK could latch after the original SUSPEND decision without forcing STOP, and requestFrom could publish RXD.AMOUNT after an error or OVERRUN. The current source combines early and live post-terminal error observations in one tested outcome, issues RESUME before bounded STOP for any error discovered after SUSPENDED, and publishes zero RX bytes on every terminal error. Both real Wire paths execute the same fake-register-tested terminal finalizer; narrow source checks bind it to the live TWIM wrapper, validated RX publication, and finite STOP/SUSPEND helpers. It also retains bounded receive lengths in both modes, pins-before-enable reinitialization, one-shot line-low recovery, bounded timeout recovery, and an explicit zero-deadline policy. The MAX17048 VCELL path also carries target-compiled high-voltage static assertions over its existing 64-bit intermediate. The final ELF resolves `TwoWire::requestFrom()` and `TwoWire::endTransmission()` from the project object rather than pulling the archive implementation. This remains a **provisional source fix** until before-START and mid-transfer SDA/SCL fault injection demonstrates uninterrupted BLE/control-loop behavior on the real nRF52840.
+
+Subsequent heart-freshness reviews blocked ancestor candidates for unchanged-generation BPM-zero
+clearing, incomplete candidate persistence/progress, stale legacy snapshots with nil freshness
+state, and negative wall-clock elapsed time preserving stale vitals or wedging candidate recovery.
+Each software finding now has a macOS-executed regression scenario. This is source/Simulator
+evidence only; it does not change the physical-validation gates below.
 
 ## Live MAX17048 validation of the earlier flashed candidate
 

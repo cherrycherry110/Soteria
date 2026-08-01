@@ -264,7 +264,9 @@ rollover-safe TWIM terminal/recovery policy. Run the harness and corresponding h
 related changes; run all eight before a firmware release. Wire-contract changes must update the
 vectors in the same change. The target standalone result is **17/17 groups (10 vectors)** plus all
 eight C++ `PASS` lines. These guards do not replace XCTest, and there is still no XCTest target or
-full PlatformIO-native firmware suite.
+full PlatformIO-native firmware suite. The macOS workflow also compiles the dependency-free heart
+freshness reducer with the persisted band model and runs replay/reorder/rollover, legacy snapshot,
+restore-before-publication, and wall-clock rollback recovery scenarios before the Simulator build.
 
 Everything else is verified **on real hardware**: flash, drive from the serial monitor (nRF52 keys
 `w`/`s`/`b`/`i`/`o`/`?`) or the phone, watch logs. Future firmware unit tests would live in a
