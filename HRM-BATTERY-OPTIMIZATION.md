@@ -63,13 +63,13 @@ so ACTIVE BPM `N` → STANDBY/INJECT BPM `0` cannot reuse a generation the app m
 reject as a duplicate. The one-byte boot field remains a random stream token,
 not an ordered epoch. The app therefore persists both accepted and candidate
 stream state: after a boot-token change or a stale receive gap, non-legacy
-vitals remain quarantined until the producer advances coherently for the full
-10-second display-staleness window. STANDBY and INJECT refresh the existing
-liveness counter on their low-rate ticks even while BPM remains zero, so a
-genuine newer inactive generation can complete quarantine without turning each
-tick into a new relay generation. Frozen 12-byte packets use their
-8-bit liveness counter with half-range rollover ordering; stale presentation is
-also recomputed before restored rows are first published. This policy covers
+vitals remain quarantined until the producer supplies at least two forward
+observations spanning the full 10-second display-staleness window. STANDBY and
+INJECT refresh the existing liveness counter on their low-rate ticks even while
+BPM remains zero, so a genuine newer inactive generation can complete
+quarantine without turning each tick into a new relay generation. Frozen
+12-byte packets use their 8-bit liveness counter with half-range rollover
+ordering; stale presentation is also recomputed before restored rows are first published. This policy covers
 the product's bounded natural relay/OS queueing model (`RELAY_STALE_MS` is 2
 seconds); the BLE manufacturer-data protocol is unauthenticated and does not
 claim protection against deliberate long-duration RF recording/replay.

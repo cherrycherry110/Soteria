@@ -11,6 +11,7 @@ dependency-free freshness state machine on the macOS CI runner. It verifies
 that duplicate and out-of-order BLE generations cannot revive stale BPM,
 trusted-stream sequence rollover remains forward progress, ambiguous boot or
 post-gap streams must demonstrate coherent progress for one full stale window,
+with at least two forward observations after the candidate packet,
 candidate state survives relaunch, old Codable snapshots still decode, a
 genuine age reset is accepted, and wire BPM `0` clears a visible reading only
 when its producer generation is newer. It also covers sparse background

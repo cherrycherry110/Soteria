@@ -51,6 +51,7 @@ struct HRMHeartMeasurementFreshnessTests {
         preQuarantineObject.removeValue(forKey: "candidateBoot")
         preQuarantineObject.removeValue(forKey: "candidateSequence")
         preQuarantineObject.removeValue(forKey: "candidateLivenessCounter")
+        preQuarantineObject.removeValue(forKey: "candidateProgressCount")
         preQuarantineObject.removeValue(forKey: "candidateStartedAt")
         preQuarantineObject.removeValue(forKey: "candidateLastProgressAt")
         preQuarantineObject["retiredBoots"] = []
@@ -206,6 +207,7 @@ struct HRMHeartMeasurementFreshnessTests {
         oldCandidateObject.removeValue(forKey: "producerSequenceBits")
         oldCandidateObject.removeValue(forKey: "candidateSequenceBits")
         oldCandidateObject.removeValue(forKey: "candidateLivenessCounter")
+        oldCandidateObject.removeValue(forKey: "candidateProgressCount")
         let oldCandidateData = try! JSONSerialization.data(withJSONObject: oldCandidateObject)
         gapRecovery = try! JSONDecoder().decode(
             HRMHeartMeasurementFreshness.self,
@@ -245,6 +247,13 @@ struct HRMHeartMeasurementFreshnessTests {
             livenessCounter: 3,
             receivedAt: start.addingTimeInterval(31), staleAfter: 10
         )
+        require(update.receivedBPM == 255,
+                "one later liveness value must not confirm a solitary candidate")
+        update = inactiveRecovery.ingest(
+            rawBPM: 0, measurementAge: nil, producerBoot: 4, producerSequence: 21,
+            livenessCounter: 4,
+            receivedAt: start.addingTimeInterval(42), staleAfter: 10
+        )
         require(update.receivedBPM == 0 && update.displayBPM == 0,
                 "periodic inactive liveness must confirm the newer zero generation")
 
@@ -271,6 +280,13 @@ struct HRMHeartMeasurementFreshnessTests {
             producerBoot: 6, producerSequence: 31, livenessCounter: 201,
             receivedAt: start.addingTimeInterval(211), staleAfter: 10
         )
+        require(update.receivedBPM == 68,
+                "a rebased stream still needs two forward observations")
+        update = inactiveLivenessRebase.ingest(
+            rawBPM: 0, measurementAge: nil,
+            producerBoot: 6, producerSequence: 31, livenessCounter: 202,
+            receivedAt: start.addingTimeInterval(222), staleAfter: 10
+        )
         require(update.receivedBPM == 0,
                 "rebased inactive liveness must recover after a new full window")
 
@@ -289,6 +305,12 @@ struct HRMHeartMeasurementFreshnessTests {
         update = sparseRecovery.ingest(
             rawBPM: 77, measurementAge: 0, producerBoot: 3, producerSequence: 101,
             receivedAt: start.addingTimeInterval(31), staleAfter: 10
+        )
+        require(update.displayBPM == 0,
+                "one sparse progression must not confirm an old solitary candidate")
+        update = sparseRecovery.ingest(
+            rawBPM: 77, measurementAge: 0, producerBoot: 3, producerSequence: 102,
+            receivedAt: start.addingTimeInterval(42), staleAfter: 10
         )
         require(update.displayBPM == 77,
                 "sparse coherent candidate progress must recover after the full stale window")

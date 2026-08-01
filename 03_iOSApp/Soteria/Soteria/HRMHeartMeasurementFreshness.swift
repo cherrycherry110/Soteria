@@ -33,6 +33,7 @@ struct HRMHeartMeasurementFreshness: Codable, Equatable {
     private var candidateSequence: UInt16?
     private var candidateSequenceBits: UInt8?
     private var candidateLivenessCounter: UInt8?
+    private var candidateProgressCount: UInt8?
     private var candidateStartedAt: Date?
     private var candidateLastProgressAt: Date?
 
@@ -48,6 +49,7 @@ struct HRMHeartMeasurementFreshness: Codable, Equatable {
         candidateSequence = nil
         candidateSequenceBits = nil
         candidateLivenessCounter = nil
+        candidateProgressCount = nil
         candidateStartedAt = nil
         candidateLastProgressAt = nil
     }
@@ -241,7 +243,10 @@ struct HRMHeartMeasurementFreshness: Codable, Equatable {
         candidateSequence = packet.sequence
         candidateLivenessCounter = packet.livenessCounter
         candidateLastProgressAt = receivedAt
-        guard Self.clampedElapsed(from: startedAt, to: receivedAt) >= staleAfter else {
+        let progressCount = min(Int(candidateProgressCount ?? 0) + 1, 255)
+        candidateProgressCount = UInt8(progressCount)
+        guard progressCount >= 2,
+              Self.clampedElapsed(from: startedAt, to: receivedAt) >= staleAfter else {
             return false
         }
 
@@ -277,6 +282,7 @@ struct HRMHeartMeasurementFreshness: Codable, Equatable {
         candidateSequence = packet.sequence
         candidateSequenceBits = packet.bits
         candidateLivenessCounter = packet.livenessCounter
+        candidateProgressCount = 0
         candidateStartedAt = receivedAt
         candidateLastProgressAt = receivedAt
     }
@@ -286,6 +292,7 @@ struct HRMHeartMeasurementFreshness: Codable, Equatable {
         candidateSequence = nil
         candidateSequenceBits = nil
         candidateLivenessCounter = nil
+        candidateProgressCount = nil
         candidateStartedAt = nil
         candidateLastProgressAt = nil
     }
