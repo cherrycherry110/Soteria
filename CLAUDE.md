@@ -262,7 +262,7 @@ feedback, and bounded nRF52 Wire waits. Eight strict C++11 host tests (commands 
 scheduler, the full measurement-age clock, low-battery and Find Me/Test Tone windows, plus
 rollover-safe TWIM terminal/recovery policy. Run the harness and corresponding host test after
 related changes; run all eight before a firmware release. Wire-contract changes must update the
-vectors in the same change. The target standalone result is **16/16 groups (10 vectors)** plus all
+vectors in the same change. The target standalone result is **17/17 groups (10 vectors)** plus all
 eight C++ `PASS` lines. These guards do not replace XCTest, and there is still no XCTest target or
 full PlatformIO-native firmware suite.
 

@@ -95,8 +95,8 @@ To avoid weakening rescue behavior, this pass does **not** change:
 
 - Host contracts: `pytest` reports 21/21 passing; the direct contract runner reports 17/17 groups and 10 vectors; all eight strict C++ helper suites pass.
 - Firmware: all four supported environments build successfully — development LED, 4 kHz passive-piezo baseline, 1.25 kHz passive-piezo evaluation, and switched-DC active buzzer. These are build results, not installed acoustic or power measurements.
-- iOS: the dependency-free Swift freshness replay/quarantine test and the full Xcode 26.5 simulator build passed on code commit `9199087` in GitHub Actions run <https://github.com/cherrycherry110/Soteria/actions/runs/30691701919>.
-- Cross-layer packet guards cover 12-, 19-, and 23-byte compatibility, uncapped measurement age, persisted accepted/candidate producer state, bounded natural-replay quarantine, stale duplicate rejection, state-transition generation advance before wire-BPM-zero clearing, and the three-byte legacy-advertising budget margin.
+- iOS: the dependency-free Swift freshness replay/quarantine test and the full Xcode 26.5 simulator build passed on source commit `02acc72` in GitHub Actions run <https://github.com/cherrycherry110/Soteria/actions/runs/30693263157>.
+- Cross-layer packet guards cover 12-, 19-, and 23-byte compatibility, uncapped measurement age, persisted accepted/candidate producer state, bounded natural-replay quarantine with sustained progress, inactive liveness without relay-generation churn, stale duplicate/relaunch rejection, state-transition generation advance before wire-BPM-zero clearing, and the three-byte legacy-advertising budget margin.
 
 ### Preserved 2026-07-30 battery candidate
 
