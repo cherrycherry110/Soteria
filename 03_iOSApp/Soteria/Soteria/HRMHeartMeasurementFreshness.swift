@@ -91,7 +91,7 @@ struct HRMHeartMeasurementFreshness: Codable, Equatable {
             receivedAt: receivedAt,
             staleAfter: staleAfter
         )
-        if accepted || receivedBPM == nil {
+        if accepted {
             receivedBPM = rawBPM
         }
         return presentation(at: receivedAt, staleAfter: staleAfter)

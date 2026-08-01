@@ -89,6 +89,10 @@ extension DiscoveredBand {
             at: now,
             staleAfter: staleAfter
         )
+        // Pre-reducer snapshots have no separately trusted raw-heart channel.
+        // Keep frozen-row/export presentation aligned with the validated live
+        // value so stale BPM or an untimestamped fault cannot bypass migration.
+        lastReceivedBpm = bpm
         if bpm == 0 { bpmUpdatedAt = nil }
     }
 }

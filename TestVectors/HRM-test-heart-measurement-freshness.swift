@@ -414,8 +414,12 @@ struct HRMHeartMeasurementFreshnessTests {
         legacyStale.normalizeHeartPresentationForRestore(
             at: restoreNow, staleAfter: 10
         )
-        require(legacyStale.bpm == 0 && legacyStale.bpmUpdatedAt == nil,
-                "recent transport receipt must not preserve stale legacy BPM")
+        require(
+            legacyStale.bpm == 0
+                && legacyStale.bpmUpdatedAt == nil
+                && legacyStale.lastReceivedBpm == 0,
+            "recent transport receipt must not preserve stale legacy BPM in live or frozen views"
+        )
 
         var legacyFault = legacySnapshot(
             bpm: bandBpmMalfunction,
@@ -425,8 +429,8 @@ struct HRMHeartMeasurementFreshnessTests {
         legacyFault.normalizeHeartPresentationForRestore(
             at: restoreNow, staleAfter: 10
         )
-        require(legacyFault.bpm == 0,
-                "untimestamped legacy malfunction must be hidden before first publish")
+        require(legacyFault.bpm == 0 && legacyFault.lastReceivedBpm == 0,
+                "untimestamped legacy malfunction must be hidden from live and frozen views")
 
         var legacyFresh = legacySnapshot(
             bpm: 73,
@@ -436,8 +440,8 @@ struct HRMHeartMeasurementFreshnessTests {
         legacyFresh.normalizeHeartPresentationForRestore(
             at: restoreNow, staleAfter: 10
         )
-        require(legacyFresh.bpm == 73,
-                "recent valid legacy BPM must remain visible during migration")
+        require(legacyFresh.bpm == 73 && legacyFresh.lastReceivedBpm == 73,
+                "recent valid legacy BPM must remain available to live and frozen views")
 
         // A persisted wall-clock timestamp in the future can result from a clock
         // correction or a snapshot written while the clock was wrong. It must
@@ -478,6 +482,27 @@ struct HRMHeartMeasurementFreshnessTests {
             restoredFutureFault.presentation(at: restoreNow, staleAfter: 10).displayBPM == 0,
             "clock rollback must hide a persisted malfunction timestamped in the future"
         )
+        update = restoredFutureFault.ingest(
+            rawBPM: 255, measurementAge: nil,
+            producerBoot: 9, producerSequence: 1,
+            receivedAt: restoreNow, staleAfter: 10
+        )
+        require(update.receivedBPM == 0 && update.displayBPM == 0,
+                "rollback rebase must not leak an unaccepted malfunction to frozen views")
+        update = restoredFutureFault.ingest(
+            rawBPM: 255, measurementAge: nil,
+            producerBoot: 9, producerSequence: 2,
+            receivedAt: restoreNow.addingTimeInterval(5), staleAfter: 10
+        )
+        require(update.receivedBPM == 0 && update.displayBPM == 0,
+                "pre-confirmation progress must not leak a malfunction to frozen views")
+        update = restoredFutureFault.ingest(
+            rawBPM: 255, measurementAge: nil,
+            producerBoot: 9, producerSequence: 3,
+            receivedAt: restoreNow.addingTimeInterval(10), staleAfter: 10
+        )
+        require(update.receivedBPM == 255 && update.displayBPM == 255,
+                "a malfunction must become visible after full producer confirmation")
 
         // A future-dated ambiguous candidate must rebase on the first packet at
         // the corrected clock and then prove two forward observations across a
@@ -504,6 +529,8 @@ struct HRMHeartMeasurementFreshnessTests {
         )
         require(update.displayBPM == 0,
                 "rollback rebase packet must remain quarantined")
+        require(update.receivedBPM == 0,
+                "rollback rebase packet must not leak unaccepted BPM to frozen views")
         update = rollbackRecovery.ingest(
             rawBPM: 82, measurementAge: 0,
             producerBoot: 2, producerSequence: 3,
@@ -511,12 +538,14 @@ struct HRMHeartMeasurementFreshnessTests {
         )
         require(update.displayBPM == 0,
                 "first post-rollback progress must remain quarantined")
+        require(update.receivedBPM == 0,
+                "pre-confirmation rollback progress must not leak raw BPM to frozen views")
         update = rollbackRecovery.ingest(
             rawBPM: 82, measurementAge: 0,
             producerBoot: 2, producerSequence: 4,
             receivedAt: restoreNow.addingTimeInterval(10), staleAfter: 10
         )
-        require(update.displayBPM == 82,
+        require(update.displayBPM == 82 && update.receivedBPM == 82,
                 "post-rollback stream must recover after a new full confirmation window")
 
         print("HRM heart measurement freshness: PASS")

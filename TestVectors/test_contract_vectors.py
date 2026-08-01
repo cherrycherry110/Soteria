@@ -947,6 +947,19 @@ def test_ios_restore_hides_stale_heart_before_publish():
     assert "normalizedBand.normalizeHeartPresentationForRestore(" in maintenance
     assert "updated.heartFreshness = normalizedBand.heartFreshness" in maintenance
 
+    models = (HERE.parent / "03_iOSApp" / "Soteria" / "Soteria" /
+              "BandModels.swift").read_text()
+    legacy = models[models.index("bpm = HRMHeartMeasurementFreshness.legacyDisplayBPM(") :]
+    legacy = legacy[: legacy.index("\n    }")]
+    assert "lastReceivedBpm = bpm" in legacy
+
+    freshness = (HERE.parent / "03_iOSApp" / "Soteria" / "Soteria" /
+                 "HRMHeartMeasurementFreshness.swift").read_text()
+    ingest = freshness[freshness.index("mutating func ingest(") :]
+    ingest = ingest[: ingest.index("    /// Re-renders persisted heart state")]
+    assert "if accepted {\n            receivedBPM = rawBPM\n        }" in ingest
+    assert "accepted || receivedBPM == nil" not in ingest
+
 
 # --- standalone runner ----------------------------------------------------------
 
