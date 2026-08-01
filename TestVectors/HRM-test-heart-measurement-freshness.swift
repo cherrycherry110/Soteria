@@ -37,11 +37,18 @@ struct HRMHeartMeasurementFreshnessTests {
                 "advancing age must preserve the original measurement anchor")
         require(update.displayBPM == 72, "the measurement must remain visible before timeout")
 
-        update = state.ingest(
+        // Persist and restore before replaying the identical current packet.
+        // This covers app relaunch as well as in-process duplicates.
+        let encoded = try! JSONEncoder().encode(state)
+        var restored = try! JSONDecoder().decode(
+            HRMHeartMeasurementFreshness.self,
+            from: encoded
+        )
+        update = restored.ingest(
             rawBPM: 72,
-            measurementAge: 3,
+            measurementAge: 4,
             producerBoot: 7,
-            producerSequence: 42,
+            producerSequence: 43,
             receivedAt: start.addingTimeInterval(12),
             staleAfter: 10
         )
@@ -50,7 +57,20 @@ struct HRMHeartMeasurementFreshnessTests {
         require(update.displayBPM == 0,
                 "a delayed duplicate must not republish stale BPM as fresh")
 
-        update = state.ingest(
+        update = restored.ingest(
+            rawBPM: 71,
+            measurementAge: 3,
+            producerBoot: 7,
+            producerSequence: 42,
+            receivedAt: start.addingTimeInterval(13),
+            staleAfter: 10
+        )
+        require(update.lastBeatTime == Date(timeIntervalSince1970: 997),
+                "an older packet must not move the measurement anchor")
+        require(update.receivedBPM == 72,
+                "an older packet must not replace accepted vitals")
+
+        update = restored.ingest(
             rawBPM: 73,
             measurementAge: 0,
             producerBoot: 7,
@@ -62,7 +82,7 @@ struct HRMHeartMeasurementFreshnessTests {
                 "a newer generation with reset age must establish a new measurement")
         require(update.displayBPM == 73, "a new measurement must be visible")
 
-        update = state.ingest(
+        update = restored.ingest(
             rawBPM: 0,
             measurementAge: 1,
             producerBoot: 7,

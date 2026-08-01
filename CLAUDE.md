@@ -167,7 +167,9 @@ parsers retain the name-derived hop-0 fallback for 12-byte firmware and accept 1
 only 23-byte packets can reconstruct an hours/days-old age after app launch. CoreBluetooth delivers
 manufacturer data **including** the company ID, so app parsers use these offsets unchanged; bleak
 strips it (it keys the dict by it), so the sniffers' offsets are 2 less. All "live" bytes are read
-passively — no GATT connection needed.
+passively — no GATT connection needed. The iOS app persists each origin's boot/sequence cursor and
+original measurement-time anchor: duplicate or out-of-order packets cannot refresh a stale BPM,
+and wire BPM `0` clears a previously visible reading immediately.
 
 > **Naming note (Soteria rebrand):** the advertised *name* is `SOTE-AABBCC` (was `BAND-`), but the
 > manufacturer **magic stays `"BAND"`** (sub-tags `"BNDI"`/`"BNDN"`) — internal on-wire signatures,

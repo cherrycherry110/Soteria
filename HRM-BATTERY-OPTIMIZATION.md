@@ -75,12 +75,18 @@ To avoid weakening rescue behavior, this pass does **not** change:
 
 ## Automated verification
 
-- Firmware: a clean PlatformIO `band_nrf52` build succeeds for `adafruit_feather_nrf52840` with the pinned Nordic platform and MAX3010x library (17,508 B RAM; 147,716 B flash). The two warnings are inside the pinned upstream SparkFun library.
-- MAX17048 decoding: host-side C++ tests cover VERSION acceptance, VCELL conversion (including 32-bit-overflow protection), 8.8 SOC rounding/clamping, and invalid one-cell-LiPo samples.
-- TWIM safety and fake-register harness: strict host-side C++ tests execute the exact terminal-finalization template used by both production Wire paths, covering early/late errors, required RESUME→STOP ordering from SUSPENDED, STOP timeout/recovery, sticky error-source clearing, a clean transaction after an error, and fail-closed rejection of full-count errored RX DMA data. Separate mutation checks prove the executable harness rejects dropped live errors, missing/reordered RESUME/STOP, and omitted timeout behavior; source-contract checks also reject conditional RESUME gates that depend on the already-cleared SUSPENDED event, a bypassed finalizer, direct publication of errored RXD.AMOUNT, an invalid direct STOP from SUSPENDED, and an unbounded hardware wait.
-- BLE/firmware guards: all 8 test groups / 10 vectors pass, including Swift stale/out-of-range handling, advert-only battery refreshes, post-BLE optional-probe ordering, shared-client fault containment, bounded receive lengths, safe TWIM reinitialization order, and rejection of direct unbounded TWIM event waits.
-- iOS: the private, manual-only GitHub Actions macOS/Xcode simulator workflow previously passed for the earlier candidate in run <https://github.com/cherrycherry110/Soteria/actions/runs/30553289297>. The current beta 1.14.5 Swift battery-ingestion edits have not yet received a fresh Xcode build.
-- Critical macro comparison against the checkpoint shows no radio, relay, advertising, sensing, or emergency timing constant changes; new constants are confined to diagnostic log gates, MAX17048 poll/retry behavior, and bounded TWIM recovery.
+### Current Codebase 7–10 source candidate
+
+- Host contracts: `pytest` reports 19/19 passing; the direct contract runner reports 15/15 groups and 10 vectors; all eight strict C++ helper suites pass.
+- Firmware: all four supported environments build successfully — development LED, 4 kHz passive-piezo baseline, 1.25 kHz passive-piezo evaluation, and switched-DC active buzzer. These are build results, not installed acoustic or power measurements.
+- iOS: the dependency-free Swift freshness replay test and the full Xcode 26.5 simulator build passed on code commit `c3b2233` in GitHub Actions run <https://github.com/cherrycherry110/Soteria/actions/runs/30690491035>.
+- Cross-layer packet guards cover 12-, 19-, and 23-byte compatibility, uncapped measurement age, persistent producer generation, stale duplicate rejection, immediate wire-BPM-zero clearing, and the three-byte legacy-advertising budget margin.
+
+### Preserved 2026-07-30 battery candidate
+
+- MAX17048 decoding host tests cover VERSION acceptance, VCELL conversion (including 32-bit-overflow protection), 8.8 SOC rounding/clamping, and invalid one-cell-LiPo samples.
+- TWIM safety and fake-register tests execute the same terminal-finalization policy used by both production Wire paths, including early/late errors, required RESUME→STOP ordering from SUSPENDED, bounded STOP recovery, sticky-error clearing, post-error clean transactions, and fail-closed rejection of errored RX DMA data.
+- The 2026-07-30 battery pass did not alter its checkpoint's radio, relay, advertising, sensing, or emergency timing constants. The later Codebase 7–10 candidate intentionally adds the separately documented HR schedule, 23-byte age, UI entrance order, and feedback variants.
 
 The exact **flashed hardware-test candidate** is `firmware.hex`, SHA-256
 `91db068ced067ccc4b31b01d4d7d275a016acbb93d7437421483e3cb58dd0c0f`. Clean and isolated
