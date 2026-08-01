@@ -929,14 +929,22 @@ def test_inactive_state_advances_life_generation_before_clearing_bpm():
 
 
 def test_ios_restore_hides_stale_heart_before_publish():
-    """A relaunched row must recompute heart presentation before republishing."""
+    """Modern and pre-feature rows normalize heart state before republishing."""
     scanner = (HERE.parent / "03_iOSApp" / "Soteria" / "Soteria" /
                "BLEScanner.swift").read_text()
     restore = scanner[scanner.index("private func restoreSession()") :]
     restore = restore[: restore.index("// MARK: - CBCentralManagerDelegate")]
-    presentation = restore.index("freshness.presentation(")
+    marker = "band.normalizeHeartPresentationForRestore("
+    assert marker in restore
+    presentation = restore.index(marker)
+    insert = restore.index("bandsByMesh[band.id] = band")
     publish = restore.index("republishBands()")
-    assert presentation < publish
+    assert presentation < insert < publish
+    assert "else if elapsed >= Self.bpmStaleAfter" not in restore
+
+    maintenance = scanner[scanner.index("private func tick()") :]
+    maintenance = maintenance[: maintenance.index("fileprivate func enqueue", 0)]
+    assert "HRMHeartMeasurementFreshness.legacyDisplayBPM(" in maintenance
 
 
 # --- standalone runner ----------------------------------------------------------

@@ -7,6 +7,39 @@ private func require(_ condition: @autoclosure () -> Bool, _ message: String) {
     }
 }
 
+private func legacySnapshot(
+    bpm: Int,
+    bpmUpdatedAt: Date?,
+    lastSeen: Date
+) -> DiscoveredBand {
+    let band = DiscoveredBand(
+        id: "ABC123",
+        name: "SOTE-ABC123",
+        rssi: -60,
+        hops: 0,
+        advState: 1,
+        isEmergency: false,
+        bpm: bpm,
+        bpmUpdatedAt: bpmUpdatedAt,
+        lastBeatTime: bpmUpdatedAt,
+        heartFreshness: nil,
+        lastReceivedBpm: bpm,
+        hasIdentity: false,
+        identity: nil,
+        canConnect: false,
+        isReachable: true,
+        isLost: false,
+        lastSeen: lastSeen,
+        battery: 80,
+        firstSeen: lastSeen
+    )
+    let encoded = try! JSONEncoder().encode(band)
+    var object = try! JSONSerialization.jsonObject(with: encoded) as! [String: Any]
+    object.removeValue(forKey: "heartFreshness")
+    let legacyData = try! JSONSerialization.data(withJSONObject: object)
+    return try! JSONDecoder().decode(DiscoveredBand.self, from: legacyData)
+}
+
 @main
 struct HRMHeartMeasurementFreshnessTests {
     static func main() {
@@ -366,6 +399,45 @@ struct HRMHeartMeasurementFreshnessTests {
         )
         require(restoredPresentation.displayBPM == 0,
                 "restored state must hide stale BPM before its first periodic UI tick")
+
+        // Exercise the containing-model migration path, not only reducer Codable.
+        // A pre-freshness snapshot can have recent transport receipt while its
+        // measurement is stale (or its untimestamped malfunction is persisted).
+        let restoreNow = start.addingTimeInterval(100)
+        var legacyStale = legacySnapshot(
+            bpm: 72,
+            bpmUpdatedAt: start,
+            lastSeen: restoreNow.addingTimeInterval(-1)
+        )
+        require(legacyStale.heartFreshness == nil,
+                "pre-feature containing snapshot must decode without a reducer")
+        legacyStale.normalizeHeartPresentationForRestore(
+            at: restoreNow, staleAfter: 10
+        )
+        require(legacyStale.bpm == 0 && legacyStale.bpmUpdatedAt == nil,
+                "recent transport receipt must not preserve stale legacy BPM")
+
+        var legacyFault = legacySnapshot(
+            bpm: bandBpmMalfunction,
+            bpmUpdatedAt: nil,
+            lastSeen: restoreNow.addingTimeInterval(-1)
+        )
+        legacyFault.normalizeHeartPresentationForRestore(
+            at: restoreNow, staleAfter: 10
+        )
+        require(legacyFault.bpm == 0,
+                "untimestamped legacy malfunction must be hidden before first publish")
+
+        var legacyFresh = legacySnapshot(
+            bpm: 73,
+            bpmUpdatedAt: restoreNow.addingTimeInterval(-2),
+            lastSeen: restoreNow.addingTimeInterval(-1)
+        )
+        legacyFresh.normalizeHeartPresentationForRestore(
+            at: restoreNow, staleAfter: 10
+        )
+        require(legacyFresh.bpm == 73,
+                "recent valid legacy BPM must remain visible during migration")
 
         print("HRM heart measurement freshness: PASS")
     }
