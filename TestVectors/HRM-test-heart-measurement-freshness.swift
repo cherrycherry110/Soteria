@@ -215,6 +215,94 @@ struct HRMHeartMeasurementFreshnessTests {
         require(update.displayBPM == 79,
                 "same-boot stream must recover after persisted quarantine")
 
+        // A genuine inactive stream keeps proving liveness even though BPM zero
+        // itself is static. The first post-gap packet remains quarantined; a
+        // later producer generation spanning the stale window must be accepted.
+        var inactiveRecovery = HRMHeartMeasurementFreshness()
+        _ = inactiveRecovery.ingest(
+            rawBPM: 255, measurementAge: nil, producerBoot: 4, producerSequence: 20,
+            receivedAt: start, staleAfter: 10
+        )
+        update = inactiveRecovery.ingest(
+            rawBPM: 0, measurementAge: nil, producerBoot: 4, producerSequence: 21,
+            receivedAt: start.addingTimeInterval(20), staleAfter: 10
+        )
+        require(update.displayBPM == 0,
+                "a stale malfunction must not remain visibly live during quarantine")
+        require(update.receivedBPM == 255,
+                "the first inactive packet after a gap must remain quarantined")
+        update = inactiveRecovery.ingest(
+            rawBPM: 0, measurementAge: nil, producerBoot: 4, producerSequence: 22,
+            receivedAt: start.addingTimeInterval(31), staleAfter: 10
+        )
+        require(update.receivedBPM == 0 && update.displayBPM == 0,
+                "periodic inactive generations must confirm genuine BPM zero")
+
+        // Background delivery can be sparse. A forward candidate packet that
+        // spans the whole stale window remains proof of a live producer even if
+        // the phone did not receive an intermediate advertisement.
+        var sparseRecovery = HRMHeartMeasurementFreshness()
+        _ = sparseRecovery.ingest(
+            rawBPM: 61, measurementAge: 0, producerBoot: 2, producerSequence: 10,
+            receivedAt: start, staleAfter: 10
+        )
+        _ = sparseRecovery.ingest(
+            rawBPM: 77, measurementAge: 0, producerBoot: 3, producerSequence: 100,
+            receivedAt: start.addingTimeInterval(20), staleAfter: 10
+        )
+        update = sparseRecovery.ingest(
+            rawBPM: 77, measurementAge: 0, producerBoot: 3, producerSequence: 101,
+            receivedAt: start.addingTimeInterval(31), staleAfter: 10
+        )
+        require(update.displayBPM == 77,
+                "sparse coherent candidate progress must recover after the full stale window")
+
+        // Frozen 12-byte compatibility uses the legacy liveness counter as an
+        // 8-bit serial number. A naturally delayed older packet must not turn a
+        // stale measurement fresh, while rollover 255 -> 0 remains valid.
+        var legacy = HRMHeartMeasurementFreshness()
+        update = legacy.ingest(
+            rawBPM: 70, measurementAge: 10,
+            producerBoot: nil, producerSequence: nil, legacyCounter: 10,
+            receivedAt: start, staleAfter: 10
+        )
+        require(update.displayBPM == 0, "legacy age at the stale boundary must be hidden")
+        update = legacy.ingest(
+            rawBPM: 70, measurementAge: 9,
+            producerBoot: nil, producerSequence: nil, legacyCounter: 9,
+            receivedAt: start.addingTimeInterval(1), staleAfter: 10
+        )
+        require(update.lastBeatTime == Date(timeIntervalSince1970: 990)
+                    && update.displayBPM == 0,
+                "an out-of-order legacy packet must not revive stale BPM")
+        update = legacy.ingest(
+            rawBPM: 71, measurementAge: 0,
+            producerBoot: nil, producerSequence: nil, legacyCounter: 11,
+            receivedAt: start.addingTimeInterval(2), staleAfter: 10
+        )
+        require(update.displayBPM == 71,
+                "a genuinely newer legacy generation must remain compatible")
+
+        var legacyRollover = HRMHeartMeasurementFreshness()
+        _ = legacyRollover.ingest(
+            rawBPM: 62, measurementAge: 1,
+            producerBoot: nil, producerSequence: nil, legacyCounter: 255,
+            receivedAt: start, staleAfter: 10
+        )
+        update = legacyRollover.ingest(
+            rawBPM: 63, measurementAge: 0,
+            producerBoot: nil, producerSequence: nil, legacyCounter: 0,
+            receivedAt: start.addingTimeInterval(1), staleAfter: 10
+        )
+        require(update.displayBPM == 63,
+                "legacy counter rollover must accept the next producer generation")
+
+        let restoredPresentation = state.presentation(
+            at: start.addingTimeInterval(20), staleAfter: 10
+        )
+        require(restoredPresentation.displayBPM == 0,
+                "restored state must hide stale BPM before its first periodic UI tick")
+
         print("HRM heart measurement freshness: PASS")
     }
 }

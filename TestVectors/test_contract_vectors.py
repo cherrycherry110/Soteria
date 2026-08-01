@@ -918,6 +918,24 @@ def test_inactive_state_advances_life_generation_before_clearing_bpm():
     advertise = apply_state.index("start_adv_with(mfr_data, MFR_LEN);")
     assert advance < clear < advertise
 
+    tick_start = firmware.index("static void tick()")
+    tick_end = firmware.index("// ---- Serial control", tick_start)
+    tick = firmware[tick_start:tick_end]
+    assert "band_state != BAND_ACTIVE" in tick
+    assert "life_generation_advance();" in tick
+    assert "start_adv_with(mfr_data, MFR_LEN);" in tick
+
+
+def test_ios_restore_hides_stale_heart_before_publish():
+    """A relaunched row must recompute heart presentation before republishing."""
+    scanner = (HERE.parent / "03_iOSApp" / "Soteria" / "Soteria" /
+               "BLEScanner.swift").read_text()
+    restore = scanner[scanner.index("private func restoreSession()") :]
+    restore = restore[: restore.index("// MARK: - CBCentralManagerDelegate")]
+    presentation = restore.index("freshness.presentation(")
+    publish = restore.index("republishBands()")
+    assert presentation < publish
+
 
 # --- standalone runner ----------------------------------------------------------
 
@@ -937,6 +955,7 @@ if __name__ == "__main__":
         test_find_mode_map_control_enters_300ms_before_sos_dome,
         test_hr_minute_duty_cycle_and_measurement_age_guards,
         test_inactive_state_advances_life_generation_before_clearing_bpm,
+        test_ios_restore_hides_stale_heart_before_publish,
         test_mesh_sniff_decode,
         test_mesh_sniff_long_classify,
     ]
