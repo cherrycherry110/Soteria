@@ -23,7 +23,14 @@ struct HRMHeartMeasurementFreshness: Codable, Equatable {
     private var producerSequence: UInt16?
     private var measurementAgeAtReceipt: Int?
     private var receivedBPM: Int?
-    private var retiredBoots: Set<UInt8>
+    // A serial-number comparison is trustworthy only while producer progress
+    // remains recent. These optional fields preserve Codable compatibility
+    // with snapshots written before stream quarantine existed.
+    private var lastProducerProgressAt: Date?
+    private var candidateBoot: UInt8?
+    private var candidateSequence: UInt16?
+    private var candidateStartedAt: Date?
+    private var candidateLastProgressAt: Date?
 
     init(lastBeatTime: Date? = nil) {
         self.lastBeatTime = lastBeatTime
@@ -31,7 +38,11 @@ struct HRMHeartMeasurementFreshness: Codable, Equatable {
         producerSequence = nil
         measurementAgeAtReceipt = nil
         receivedBPM = nil
-        retiredBoots = []
+        lastProducerProgressAt = nil
+        candidateBoot = nil
+        candidateSequence = nil
+        candidateStartedAt = nil
+        candidateLastProgressAt = nil
     }
 
     mutating func ingest(
@@ -46,7 +57,8 @@ struct HRMHeartMeasurementFreshness: Codable, Equatable {
             measurementAge: measurementAge,
             producerBoot: producerBoot,
             producerSequence: producerSequence,
-            receivedAt: receivedAt
+            receivedAt: receivedAt,
+            staleAfter: staleAfter
         )
         if accepted || receivedBPM == nil {
             receivedBPM = rawBPM
@@ -81,15 +93,20 @@ struct HRMHeartMeasurementFreshness: Codable, Equatable {
     }
 
     /// Returns true only when the packet belongs to the accepted producer
-    /// stream. Delayed duplicates and packets from retired boots cannot replace
-    /// either vitals or the measurement anchor.
+    /// stream. A boot byte is a token, not an ordered epoch: stream changes and
+    /// same-stream packets after a stale receive gap must prove liveness first.
     private mutating func observe(
         measurementAge: Int?,
         producerBoot: UInt8?,
         producerSequence: UInt16?,
-        receivedAt: Date
+        receivedAt: Date,
+        staleAfter: TimeInterval
     ) -> Bool {
         guard let boot = producerBoot, let sequence = producerSequence else {
+            self.producerBoot = nil
+            self.producerSequence = nil
+            lastProducerProgressAt = nil
+            clearCandidate()
             observeLegacy(measurementAge: measurementAge, receivedAt: receivedAt)
             return true
         }
@@ -98,25 +115,91 @@ struct HRMHeartMeasurementFreshness: Codable, Equatable {
               let currentSequence = self.producerSequence else {
             self.producerBoot = boot
             self.producerSequence = sequence
+            lastProducerProgressAt = receivedAt
+            clearCandidate()
             applyAcceptedAge(measurementAge, receivedAt: receivedAt, streamIsNew: false)
             return true
         }
 
-        if boot != currentBoot {
-            guard !retiredBoots.contains(boot) else { return false }
-            retiredBoots.insert(currentBoot)
-            self.producerBoot = boot
+        let progressAge = lastProducerProgressAt.map {
+            receivedAt.timeIntervalSince($0)
+        }
+        let currentStreamIsTrusted = boot == currentBoot
+            && progressAge.map { $0 >= 0 && $0 < staleAfter } == true
+
+        if currentStreamIsTrusted {
+            let delta = sequence &- currentSequence
+            guard delta != 0 else { return false }
+            guard delta < 0x8000 else { return false }
+
             self.producerSequence = sequence
-            applyAcceptedAge(measurementAge, receivedAt: receivedAt, streamIsNew: true)
+            lastProducerProgressAt = receivedAt
+            clearCandidate()
+            applyAcceptedAge(measurementAge, receivedAt: receivedAt, streamIsNew: false)
             return true
         }
 
-        let delta = sequence &- currentSequence
-        guard delta != 0 else { return false }
-        guard delta < 0x8000 else { return false }
+        guard confirmAmbiguousStream(
+            boot: boot,
+            sequence: sequence,
+            receivedAt: receivedAt,
+            staleAfter: staleAfter
+        ) else { return false }
 
+        applyAcceptedAge(measurementAge, receivedAt: receivedAt, streamIsNew: true)
+        return true
+    }
+
+    private mutating func clearCandidate() {
+        candidateBoot = nil
+        candidateSequence = nil
+        candidateStartedAt = nil
+        candidateLastProgressAt = nil
+    }
+
+    /// Natural relay/OS replay is bounded to seconds. Requiring coherent
+    /// producer progress for the full display-staleness window prevents those
+    /// packets from reviving old vitals. Deliberate long-duration radio replay
+    /// is outside this non-cryptographic telemetry protocol's threat model.
+    private mutating func confirmAmbiguousStream(
+        boot: UInt8,
+        sequence: UInt16,
+        receivedAt: Date,
+        staleAfter: TimeInterval
+    ) -> Bool {
+        guard candidateBoot == boot,
+              let previousSequence = candidateSequence,
+              let startedAt = candidateStartedAt,
+              let previousProgressAt = candidateLastProgressAt else {
+            candidateBoot = boot
+            candidateSequence = sequence
+            candidateStartedAt = receivedAt
+            candidateLastProgressAt = receivedAt
+            return false
+        }
+
+        let delta = sequence &- previousSequence
+        guard delta != 0, delta < 0x8000 else { return false }
+
+        let progressGap = receivedAt.timeIntervalSince(previousProgressAt)
+        guard progressGap >= 0 else { return false }
+        guard progressGap <= staleAfter else {
+            candidateSequence = sequence
+            candidateStartedAt = receivedAt
+            candidateLastProgressAt = receivedAt
+            return false
+        }
+
+        candidateSequence = sequence
+        candidateLastProgressAt = receivedAt
+        guard receivedAt.timeIntervalSince(startedAt) >= staleAfter else {
+            return false
+        }
+
+        self.producerBoot = boot
         self.producerSequence = sequence
-        applyAcceptedAge(measurementAge, receivedAt: receivedAt, streamIsNew: false)
+        lastProducerProgressAt = receivedAt
+        clearCandidate()
         return true
     }
 

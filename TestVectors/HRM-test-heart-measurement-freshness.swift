@@ -44,6 +44,19 @@ struct HRMHeartMeasurementFreshnessTests {
             HRMHeartMeasurementFreshness.self,
             from: encoded
         )
+
+        var preQuarantineObject = try! JSONSerialization.jsonObject(with: encoded) as! [String: Any]
+        preQuarantineObject.removeValue(forKey: "lastProducerProgressAt")
+        preQuarantineObject.removeValue(forKey: "candidateBoot")
+        preQuarantineObject.removeValue(forKey: "candidateSequence")
+        preQuarantineObject.removeValue(forKey: "candidateStartedAt")
+        preQuarantineObject.removeValue(forKey: "candidateLastProgressAt")
+        preQuarantineObject["retiredBoots"] = []
+        let preQuarantineData = try! JSONSerialization.data(withJSONObject: preQuarantineObject)
+        _ = try! JSONDecoder().decode(
+            HRMHeartMeasurementFreshness.self,
+            from: preQuarantineData
+        )
         update = restored.ingest(
             rawBPM: 72,
             measurementAge: 4,
@@ -78,21 +91,50 @@ struct HRMHeartMeasurementFreshnessTests {
             receivedAt: start.addingTimeInterval(60),
             staleAfter: 10
         )
-        require(update.lastBeatTime == Date(timeIntervalSince1970: 1_060),
-                "a newer generation with reset age must establish a new measurement")
-        require(update.displayBPM == 73, "a new measurement must be visible")
+        require(update.displayBPM == 0,
+                "the first packet after a stale receive gap must remain quarantined")
+        _ = restored.ingest(
+            rawBPM: 73,
+            measurementAge: 5,
+            producerBoot: 7,
+            producerSequence: 49,
+            receivedAt: start.addingTimeInterval(65),
+            staleAfter: 10
+        )
+        update = restored.ingest(
+            rawBPM: 73,
+            measurementAge: 0,
+            producerBoot: 7,
+            producerSequence: 54,
+            receivedAt: start.addingTimeInterval(70),
+            staleAfter: 10
+        )
+        require(update.lastBeatTime == Date(timeIntervalSince1970: 1_070),
+                "coherent progress after a gap must establish a new measurement")
+        require(update.displayBPM == 73, "a confirmed new measurement must be visible")
+
+        update = restored.ingest(
+            rawBPM: 0,
+            measurementAge: 0,
+            producerBoot: 7,
+            producerSequence: 54,
+            receivedAt: start.addingTimeInterval(70.5),
+            staleAfter: 10
+        )
+        require(update.displayBPM == 73,
+                "a duplicate generation must not change vitals, including BPM zero")
 
         update = restored.ingest(
             rawBPM: 0,
             measurementAge: 1,
             producerBoot: 7,
-            producerSequence: 45,
-            receivedAt: start.addingTimeInterval(61),
+            producerSequence: 55,
+            receivedAt: start.addingTimeInterval(71),
             staleAfter: 10
         )
         require(update.displayBPM == 0,
                 "wire BPM zero must immediately clear a prior valid reading")
-        require(update.lastBeatTime == Date(timeIntervalSince1970: 1_060),
+        require(update.lastBeatTime == Date(timeIntervalSince1970: 1_070),
                 "waiting must retain the historical measurement timestamp")
 
         var rollover = HRMHeartMeasurementFreshness()

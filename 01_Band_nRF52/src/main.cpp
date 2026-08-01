@@ -357,6 +357,13 @@ static uint8_t my_id[3]  = {0, 0, 0};   // this band's originator id
 static uint8_t boot_id   = 0;           // random per power-cycle
 static uint16_t own_seq  = 0;           // bumped per fresh own life packet
 
+static void life_generation_advance()
+{
+    ++own_seq;  // uint16 rollover is intentional; the app uses half-range ordering
+    mfr_data[MFR_OFFSET_SEQ]     = (uint8_t)(own_seq & 0xFFU);
+    mfr_data[MFR_OFFSET_SEQ + 1] = (uint8_t)(own_seq >> 8U);
+}
+
 // ---- Mesh: dedup cache + relay queue -----------------------------------------
 // TTL caps flood depth; the (orig,boot,seq) cache stops duplicates AND loops
 // (a packet that circles back is, by definition, already in the cache).
@@ -1820,6 +1827,11 @@ static void apply_state()
         sos_store(false);
     }
 
+    // State/BPM changes are semantic packet changes, so advance the producer
+    // generation before publishing. In particular, ACTIVE BPM N -> STANDBY
+    // BPM 0 must not reuse a sequence the app correctly rejects as a duplicate.
+    life_generation_advance();
+
     // The sensor is intentionally shut down outside ACTIVE. Publish waiting
     // before constructing the state advert; never leak stale BPM or 0xFF from
     // the prior ACTIVE session into STANDBY/INJECT.
@@ -2295,10 +2307,8 @@ void loop()
                 // have something new to flood, and the phone keeps seeing us.
                 last_seq_ms = now;
                 own_hold_until_ms = now + OWN_HOLD_MS;   // guarantee it airs
-                own_seq++;
-                mfr_data[MFR_OFFSET_SEQ]     = own_seq & 0xFF;
-                mfr_data[MFR_OFFSET_SEQ + 1] = (own_seq >> 8) & 0xFF;
-                mfr_data[MFR_OFFSET_HOPS]    = 0;
+                life_generation_advance();
+                mfr_data[MFR_OFFSET_HOPS] = 0;
                 start_adv_with(mfr_data, MFR_LEN);
                 MLOGF("[mesh] TX own beacon seq=%u\n", own_seq);
             } else if (!own_hold && identity_len &&
