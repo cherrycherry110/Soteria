@@ -65,6 +65,33 @@ struct DiscoveredBand: Identifiable, Codable {
     let firstSeen: Date         // first packet this session — for the export report
 }
 
+extension DiscoveredBand {
+    /// Normalizes both current and pre-freshness snapshots before BLEScanner
+    /// inserts the row into its first published array after relaunch.
+    mutating func normalizeHeartPresentationForRestore(
+        at now: Date,
+        staleAfter: TimeInterval
+    ) {
+        if let heartFreshness {
+            let heart = heartFreshness.presentation(at: now, staleAfter: staleAfter)
+            lastReceivedBpm = heart.receivedBPM
+            lastBeatTime = heart.lastBeatTime
+            bpm = heart.displayBPM
+            bpmUpdatedAt = heart.bpmUpdatedAt
+            return
+        }
+
+        bpm = HRMHeartMeasurementFreshness.legacyDisplayBPM(
+            rawBPM: bpm,
+            lastSeen: lastSeen,
+            bpmUpdatedAt: bpmUpdatedAt,
+            at: now,
+            staleAfter: staleAfter
+        )
+        if bpm == 0 { bpmUpdatedAt = nil }
+    }
+}
+
 let bandBpmMalfunction = 255
 
 /// One directed radio link in the mesh map (firmware M7 "BNDN" reports plus

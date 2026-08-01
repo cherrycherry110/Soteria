@@ -54,6 +54,25 @@ struct HRMHeartMeasurementFreshness: Codable, Equatable {
         candidateLastProgressAt = nil
     }
 
+    /// Migration-only fallback for snapshots written before the persisted
+    /// freshness reducer existed. Transport receipt is necessary but never
+    /// sufficient: only a timestamped, recent real reading may be displayed.
+    static func legacyDisplayBPM(
+        rawBPM: Int,
+        lastSeen: Date,
+        bpmUpdatedAt: Date?,
+        at now: Date,
+        staleAfter: TimeInterval
+    ) -> Int {
+        guard (1...254).contains(rawBPM),
+              Self.clampedElapsed(from: lastSeen, to: now) < staleAfter,
+              let bpmUpdatedAt,
+              Self.clampedElapsed(from: bpmUpdatedAt, to: now) < staleAfter else {
+            return 0
+        }
+        return rawBPM
+    }
+
     mutating func ingest(
         rawBPM: Int,
         measurementAge: Int?,

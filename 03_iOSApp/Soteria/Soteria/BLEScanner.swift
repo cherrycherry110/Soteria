@@ -472,17 +472,15 @@ final class BLEScanner: NSObject, ObservableObject {
             }
             let canConnect = peripheralForMesh[mesh] != nil
 
-            let heart = band.heartFreshness?.presentation(
+            let newBpm: Int = band.heartFreshness?.presentation(
                 at: now, staleAfter: Self.bpmStaleAfter
+            ).displayBPM ?? HRMHeartMeasurementFreshness.legacyDisplayBPM(
+                rawBPM: band.bpm,
+                lastSeen: band.lastSeen,
+                bpmUpdatedAt: band.bpmUpdatedAt,
+                at: now,
+                staleAfter: Self.bpmStaleAfter
             )
-            let newBpm: Int = heart?.displayBPM ?? {
-                // Migration fallback for snapshots predating persisted heart
-                // freshness. Even a stored malfunction is not live forever.
-                guard now.timeIntervalSince(band.lastSeen) < Self.bpmStaleAfter,
-                      let at = band.bpmUpdatedAt,
-                      now.timeIntervalSince(at) < Self.bpmStaleAfter else { return 0 }
-                return band.bpm
-            }()
 
             if band.isReachable != reachable || band.isLost != lost
                 || band.bpm != newBpm || band.canConnect != canConnect {
@@ -718,20 +716,9 @@ final class BLEScanner: NSObject, ObservableObject {
                 ? Self.unreachableAfterBackground : Self.unreachableAfter)
             band.isLost = band.isReachable && elapsed >= (band.advState != 0
                 ? Self.lostAfterActive : Self.lostAfterStandby)
-            if let freshness = band.heartFreshness {
-                let heart = freshness.presentation(
-                    at: now, staleAfter: Self.bpmStaleAfter
-                )
-                band.lastReceivedBpm = heart.receivedBPM
-                band.lastBeatTime = heart.lastBeatTime
-                band.bpm = heart.displayBPM
-                band.bpmUpdatedAt = heart.bpmUpdatedAt
-            } else if elapsed >= Self.bpmStaleAfter {
-                // Migration path for a pre-freshness snapshot: stale persisted
-                // presentation is hidden before the first array publication.
-                band.bpm = 0
-                band.bpmUpdatedAt = nil
-            }
+            band.normalizeHeartPresentationForRestore(
+                at: now, staleAfter: Self.bpmStaleAfter
+            )
             bandsByMesh[band.id] = band
         }
         for (reporter, links) in snapshot.neighborReports

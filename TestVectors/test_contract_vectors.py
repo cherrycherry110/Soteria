@@ -942,7 +942,7 @@ def test_ios_restore_hides_stale_heart_before_publish():
     assert presentation < insert < publish
     assert "else if elapsed >= Self.bpmStaleAfter" not in restore
 
-    maintenance = scanner[scanner.index("private func tick()") :]
+    maintenance = scanner[scanner.index("private func recomputeReachability()") :]
     maintenance = maintenance[: maintenance.index("fileprivate func enqueue", 0)]
     assert "HRMHeartMeasurementFreshness.legacyDisplayBPM(" in maintenance
 
