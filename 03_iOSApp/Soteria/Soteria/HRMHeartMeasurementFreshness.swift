@@ -65,9 +65,9 @@ struct HRMHeartMeasurementFreshness: Codable, Equatable {
         staleAfter: TimeInterval
     ) -> Int {
         guard (1...254).contains(rawBPM),
-              Self.clampedElapsed(from: lastSeen, to: now) < staleAfter,
+              Self.isFresh(lastSeen, at: now, staleAfter: staleAfter),
               let bpmUpdatedAt,
-              Self.clampedElapsed(from: bpmUpdatedAt, to: now) < staleAfter else {
+              Self.isFresh(bpmUpdatedAt, at: now, staleAfter: staleAfter) else {
             return 0
         }
         return rawBPM
@@ -112,13 +112,13 @@ struct HRMHeartMeasurementFreshness: Codable, Equatable {
             // progressing. Static duplicates and restored stale state must not
             // keep a superseded fault visible forever.
             let producerIsFresh = lastProducerProgressAt.map {
-                Self.clampedElapsed(from: $0, to: receivedAt) < staleAfter
+                Self.isFresh($0, at: receivedAt, staleAfter: staleAfter)
             } ?? false
             displayBPM = producerIsFresh ? 255 : 0
             updatedAt = nil
         case 1...254:
             let measurementIsFresh = lastBeatTime.map {
-                Self.clampedElapsed(from: $0, to: receivedAt) < staleAfter
+                Self.isFresh($0, at: receivedAt, staleAfter: staleAfter)
             } ?? false
             displayBPM = measurementIsFresh ? effectiveBPM : 0
             updatedAt = lastBeatTime
@@ -190,7 +190,7 @@ struct HRMHeartMeasurementFreshness: Codable, Equatable {
         }
 
         let progressAge = lastProducerProgressAt.map {
-            Self.clampedElapsed(from: $0, to: receivedAt)
+            Self.nonnegativeElapsed(from: $0, to: receivedAt) ?? .infinity
         } ?? .infinity
         if packet.isSameStream(as: current), progressAge < staleAfter {
             // Duplicates and backwards half-range packets are ignored and cannot
@@ -233,7 +233,12 @@ struct HRMHeartMeasurementFreshness: Codable, Equatable {
         }
 
         let progressGap = receivedAt.timeIntervalSince(previousProgressAt)
-        guard progressGap >= 0 else { return false }
+        guard progressGap >= 0 else {
+            // A wall-clock correction invalidates persisted quarantine timing.
+            // Rebase at this packet and demand a new full confirmation window.
+            startCandidate(packet, receivedAt: receivedAt)
+            return false
+        }
         let generationAdvanced = packet.isStrictlyNewer(than: candidate)
         let livenessAdvanced = packet.hasNewerLiveness(than: candidate)
         guard generationAdvanced || livenessAdvanced else {
@@ -265,7 +270,8 @@ struct HRMHeartMeasurementFreshness: Codable, Equatable {
         let progressCount = min(Int(candidateProgressCount ?? 0) + 1, 255)
         candidateProgressCount = UInt8(progressCount)
         guard progressCount >= 2,
-              Self.clampedElapsed(from: startedAt, to: receivedAt) >= staleAfter else {
+              Self.nonnegativeElapsed(from: startedAt, to: receivedAt)
+                  .map({ $0 >= staleAfter }) == true else {
             return false
         }
 
@@ -389,8 +395,21 @@ struct HRMHeartMeasurementFreshness: Codable, Equatable {
         }
     }
 
-    private static func clampedElapsed(from earlier: Date, to later: Date) -> TimeInterval {
-        max(0, later.timeIntervalSince(earlier))
+    private static func nonnegativeElapsed(
+        from earlier: Date,
+        to later: Date
+    ) -> TimeInterval? {
+        let elapsed = later.timeIntervalSince(earlier)
+        return elapsed >= 0 ? elapsed : nil
+    }
+
+    private static func isFresh(
+        _ timestamp: Date,
+        at now: Date,
+        staleAfter: TimeInterval
+    ) -> Bool {
+        nonnegativeElapsed(from: timestamp, to: now)
+            .map({ $0 < staleAfter }) == true
     }
 
     private struct PacketCursor {
