@@ -72,8 +72,9 @@ extension DiscoveredBand {
         at now: Date,
         staleAfter: TimeInterval
     ) {
-        if let heartFreshness {
-            let heart = heartFreshness.presentation(at: now, staleAfter: staleAfter)
+        if var freshness = heartFreshness {
+            let heart = freshness.presentation(at: now, staleAfter: staleAfter)
+            heartFreshness = freshness
             lastReceivedBpm = heart.receivedBPM
             lastBeatTime = heart.lastBeatTime
             bpm = heart.displayBPM

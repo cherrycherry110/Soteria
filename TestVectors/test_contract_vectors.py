@@ -944,7 +944,8 @@ def test_ios_restore_hides_stale_heart_before_publish():
 
     maintenance = scanner[scanner.index("private func recomputeReachability()") :]
     maintenance = maintenance[: maintenance.index("fileprivate func enqueue", 0)]
-    assert "HRMHeartMeasurementFreshness.legacyDisplayBPM(" in maintenance
+    assert "normalizedBand.normalizeHeartPresentationForRestore(" in maintenance
+    assert "updated.heartFreshness = normalizedBand.heartFreshness" in maintenance
 
 
 # --- standalone runner ----------------------------------------------------------

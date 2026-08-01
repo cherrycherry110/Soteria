@@ -472,22 +472,28 @@ final class BLEScanner: NSObject, ObservableObject {
             }
             let canConnect = peripheralForMesh[mesh] != nil
 
-            let newBpm: Int = band.heartFreshness?.presentation(
+            var normalizedBand = band
+            normalizedBand.normalizeHeartPresentationForRestore(
                 at: now, staleAfter: Self.bpmStaleAfter
-            ).displayBPM ?? HRMHeartMeasurementFreshness.legacyDisplayBPM(
-                rawBPM: band.bpm,
-                lastSeen: band.lastSeen,
-                bpmUpdatedAt: band.bpmUpdatedAt,
-                at: now,
-                staleAfter: Self.bpmStaleAfter
             )
+            let newBpm = normalizedBand.bpm
+            let heartStateChanged =
+                normalizedBand.heartFreshness != band.heartFreshness
+                || normalizedBand.lastReceivedBpm != band.lastReceivedBpm
+                || normalizedBand.lastBeatTime != band.lastBeatTime
+                || normalizedBand.bpmUpdatedAt != band.bpmUpdatedAt
 
             if band.isReachable != reachable || band.isLost != lost
-                || band.bpm != newBpm || band.canConnect != canConnect {
+                || band.bpm != newBpm || band.canConnect != canConnect
+                || heartStateChanged {
                 var updated = band
                 updated.isReachable = reachable
                 updated.isLost = lost
                 updated.bpm = newBpm
+                updated.bpmUpdatedAt = normalizedBand.bpmUpdatedAt
+                updated.lastBeatTime = normalizedBand.lastBeatTime
+                updated.lastReceivedBpm = normalizedBand.lastReceivedBpm
+                updated.heartFreshness = normalizedBand.heartFreshness
                 updated.canConnect = canConnect
                 bandsByMesh[mesh] = updated
                 changed = true

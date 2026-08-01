@@ -82,6 +82,7 @@ struct HRMHeartMeasurementFreshness: Codable, Equatable {
         receivedAt: Date,
         staleAfter: TimeInterval
     ) -> HRMHeartMeasurementUpdate {
+        invalidateFutureTimestamps(at: receivedAt)
         let accepted = observe(
             measurementAge: measurementAge,
             producerBoot: producerBoot,
@@ -99,10 +100,11 @@ struct HRMHeartMeasurementFreshness: Codable, Equatable {
     /// Re-renders persisted heart state against the current wall clock without
     /// accepting a radio packet. Restore calls this before publishing a row so a
     /// stale BPM cannot flash during the first reachability-loop interval.
-    func presentation(
+    mutating func presentation(
         at receivedAt: Date,
         staleAfter: TimeInterval
     ) -> HRMHeartMeasurementUpdate {
+        invalidateFutureTimestamps(at: receivedAt)
         let effectiveBPM = receivedBPM ?? 0
         let displayBPM: Int
         let updatedAt: Date?
@@ -392,6 +394,33 @@ struct HRMHeartMeasurementFreshness: Codable, Equatable {
             lastBeatTime = min(existing, candidate)
         } else {
             lastBeatTime = candidate
+        }
+    }
+
+    /// A wall-clock rollback makes future-dated persisted observations
+    /// untrustworthy. Clear their presentation state permanently so it cannot
+    /// revive when wall time later catches up; retain only the accepted cursor
+    /// so new radio progress must still complete the normal quarantine.
+    private mutating func invalidateFutureTimestamps(at now: Date) {
+        if let lastProducerProgressAt,
+           Self.nonnegativeElapsed(from: lastProducerProgressAt, to: now) == nil {
+            receivedBPM = nil
+            lastBeatTime = nil
+            self.lastProducerProgressAt = nil
+        } else if let lastBeatTime,
+                  Self.nonnegativeElapsed(from: lastBeatTime, to: now) == nil {
+            receivedBPM = nil
+            self.lastBeatTime = nil
+        }
+
+        let candidateStartsInFuture = candidateStartedAt.map {
+            Self.nonnegativeElapsed(from: $0, to: now) == nil
+        } ?? false
+        let candidateProgressesInFuture = candidateLastProgressAt.map {
+            Self.nonnegativeElapsed(from: $0, to: now) == nil
+        } ?? false
+        if candidateStartsInFuture || candidateProgressesInFuture {
+            clearCandidate()
         }
     }
 
