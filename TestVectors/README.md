@@ -16,9 +16,10 @@ candidate state survives relaunch, old Codable snapshots still decode, a
 genuine age reset is accepted, and wire BPM `0` clears a visible reading only
 when its producer generation is newer. It also covers sparse background
 candidate delivery, STANDBY/INJECT zero recovery, stale restore presentation,
-pre-freshness snapshot migration, permanent invalidation of future-dated heart
-state after wall-clock rollback, fail-closed recovery through the full
-quarantine, and natural reordering plus rollover for the frozen 12-byte packet's
+pre-freshness snapshot migration across live and frozen/export channels,
+permanent invalidation of future-dated heart state after wall-clock rollback,
+suppression of unaccepted BPM and malfunction values during fail-closed recovery
+through the full quarantine, and natural reordering plus rollover for the frozen 12-byte packet's
 8-bit liveness counter.
 
 - **`ble_contract_vectors.json`** — golden packets, one per interesting case (all three magics,

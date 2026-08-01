@@ -76,14 +76,15 @@ claim protection against deliberate long-duration RF recording/replay.
 
 Backward-compatible restore now treats snapshots that predate persisted heart-freshness state as
 untrusted: a recent row-reception timestamp alone cannot retain BPM without a separately fresh BPM
-update timestamp. Modern and legacy restored rows are normalized before publication. Heart
+update timestamp. Modern and legacy restored rows are normalized before publication, including the
+raw last-contact value used by unreachable rows and session export. Heart
 timestamps from the future after a wall-clock rollback fail closed and are invalidated so they
 cannot revive when wall time later catches up; any persisted candidate with a future progress
 timestamp is rebased to the first coherent
 post-rollback observation and must complete the normal two-forward-observation, 10-second
-quarantine before vitals can reappear.
+quarantine before either live or last-contact vitals can reappear.
 
-The current candidate self-identifies as `BETA 1.16.0`.
+The current candidate self-identifies as `BETA 1.16.1`.
 
 ## Deliberately unchanged by the 2026-07-30 battery pass
 
@@ -106,8 +107,8 @@ To avoid weakening rescue behavior, this pass does **not** change:
 
 - Host contracts: `pytest` reports 21/21 passing; the direct contract runner reports 17/17 groups and 10 vectors; all eight strict C++ helper suites pass.
 - Firmware: all four supported environments build successfully — development LED, 4 kHz passive-piezo baseline, 1.25 kHz passive-piezo evaluation, and switched-DC active buzzer. These are build results, not installed acoustic or power measurements.
-- iOS: the dependency-free Swift freshness replay/quarantine test and the full Xcode 26.5 simulator build passed on source commit `4516db5c58e83abc2e1476f830995c289ac97b7b` in GitHub Actions run <https://github.com/cherrycherry110/Soteria/actions/runs/30694494909>.
-- Cross-layer packet guards cover 12-, 19-, and 23-byte compatibility, uncapped measurement age, persisted accepted/candidate producer state, bounded natural-replay quarantine with sustained progress, inactive liveness without relay-generation churn, legacy nil-freshness migration, wall-clock rollback fail-closed recovery, stale duplicate/relaunch rejection, state-transition generation advance before wire-BPM-zero clearing, and the three-byte legacy-advertising budget margin.
+- iOS: the dependency-free Swift freshness replay/quarantine test and the full Xcode 26.5 simulator build passed on exact source commit `d1d12b7b1707db158f663af9961aa47293a14914` in GitHub Actions run <https://github.com/cherrycherry110/Soteria/actions/runs/30695300454>.
+- Cross-layer packet guards cover 12-, 19-, and 23-byte compatibility, uncapped measurement age, persisted accepted/candidate producer state, bounded natural-replay quarantine with sustained progress, inactive liveness without relay-generation churn, legacy nil-freshness migration across live and last-contact presentation, wall-clock rollback fail-closed recovery without exposing quarantined BPM/255 through unreachable rows or export, stale duplicate/relaunch rejection, state-transition generation advance before wire-BPM-zero clearing, and the three-byte legacy-advertising budget margin.
 
 ### Preserved 2026-07-30 battery candidate
 
@@ -129,9 +130,11 @@ Independent review rejected the earlier candidate because the pinned framework s
 
 Subsequent heart-freshness reviews blocked ancestor candidates for unchanged-generation BPM-zero
 clearing, incomplete candidate persistence/progress, stale legacy snapshots with nil freshness
-state, and negative wall-clock elapsed time preserving stale vitals or wedging candidate recovery.
-Each software finding now has a macOS-executed regression scenario. This is source/Simulator
-evidence only; it does not change the physical-validation gates below.
+state, negative wall-clock elapsed time preserving stale vitals or wedging candidate recovery, and
+untrusted values bypassing quarantine through the unreachable-row/session-export path. Each
+software finding now has a macOS-executed green regression scenario; no failed compile-only Actions
+run is treated as behavioral RED evidence. This is source/Simulator evidence only; it does not
+change the physical-validation gates below.
 
 ## Live MAX17048 validation of the earlier flashed candidate
 
