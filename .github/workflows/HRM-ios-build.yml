@@ -29,6 +29,15 @@ jobs:
           xcodebuild -version
           swift --version
 
+      - name: Test heart-measurement freshness
+        working-directory: 03_iOSApp/Soteria
+        run: |
+          xcrun swiftc \
+            Soteria/HRMHeartMeasurementFreshness.swift \
+            ../../TestVectors/HRM-test-heart-measurement-freshness.swift \
+            -o "$RUNNER_TEMP/HRM-test-heart-measurement-freshness"
+          "$RUNNER_TEMP/HRM-test-heart-measurement-freshness"
+
       - name: Build for iOS Simulator
         working-directory: 03_iOSApp/Soteria
         run: |
