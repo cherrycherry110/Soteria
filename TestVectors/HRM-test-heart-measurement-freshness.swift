@@ -457,6 +457,12 @@ struct HRMHeartMeasurementFreshnessTests {
             restoredFutureBPM.presentation(at: restoreNow, staleAfter: 10).displayBPM == 0,
             "clock rollback must hide a persisted BPM timestamped in the future"
         )
+        require(
+            restoredFutureBPM.presentation(
+                at: futureSnapshotTime.addingTimeInterval(1), staleAfter: 10
+            ).displayBPM == 0,
+            "a detected future timestamp must be invalidated, not revive when wall time catches up"
+        )
 
         var futureFault = HRMHeartMeasurementFreshness()
         _ = futureFault.ingest(
