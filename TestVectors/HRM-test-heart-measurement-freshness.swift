@@ -449,7 +449,7 @@ struct HRMHeartMeasurementFreshnessTests {
             producerBoot: 8, producerSequence: 1,
             receivedAt: future, staleAfter: 10
         )
-        let restoredFutureBPM = try! JSONDecoder().decode(
+        var restoredFutureBPM = try! JSONDecoder().decode(
             HRMHeartMeasurementFreshness.self,
             from: JSONEncoder().encode(futureBPM)
         )
@@ -459,7 +459,7 @@ struct HRMHeartMeasurementFreshnessTests {
         )
         require(
             restoredFutureBPM.presentation(
-                at: futureSnapshotTime.addingTimeInterval(1), staleAfter: 10
+                at: future.addingTimeInterval(1), staleAfter: 10
             ).displayBPM == 0,
             "a detected future timestamp must be invalidated, not revive when wall time catches up"
         )
@@ -470,7 +470,7 @@ struct HRMHeartMeasurementFreshnessTests {
             producerBoot: 8, producerSequence: 1,
             receivedAt: future, staleAfter: 10
         )
-        let restoredFutureFault = try! JSONDecoder().decode(
+        var restoredFutureFault = try! JSONDecoder().decode(
             HRMHeartMeasurementFreshness.self,
             from: JSONEncoder().encode(futureFault)
         )
