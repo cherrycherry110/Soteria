@@ -330,7 +330,7 @@ final class BLEScanner: NSObject, ObservableObject {
                         measurementAge: Int?,
                         producerBoot: UInt8?,
                         producerSequence: UInt16?,
-                        legacyCounter: UInt8?,
+                        livenessCounter: UInt8?,
                         battery: Int?,
                         hasIdentity: Bool) {
         let now = Date()
@@ -371,7 +371,7 @@ final class BLEScanner: NSObject, ObservableObject {
             measurementAge: measurementAge,
             producerBoot: producerBoot,
             producerSequence: producerSequence,
-            legacyCounter: legacyCounter,
+            livenessCounter: livenessCounter,
             receivedAt: now,
             staleAfter: Self.bpmStaleAfter
         )
@@ -825,7 +825,7 @@ extension BLEScanner: CBCentralManagerDelegate {
                         measurementAge: parsed.measurementAge,
                         producerBoot: parsed.producerBoot,
                         producerSequence: parsed.producerSequence,
-                        legacyCounter: parsed.legacyCounter,
+                        livenessCounter: parsed.livenessCounter,
                         battery: parsed.battery,
                         hasIdentity: parsed.hasIdentity)
         }
@@ -850,7 +850,7 @@ extension BLEScanner: CBCentralManagerDelegate {
         let measurementAge: Int?
         let producerBoot: UInt8?
         let producerSequence: UInt16?
-        let legacyCounter: UInt8?
+        let livenessCounter: UInt8?
         let battery: Int?
         let hasIdentity: Bool
     }
@@ -883,9 +883,7 @@ extension BLEScanner: CBCentralManagerDelegate {
         let producerSequence: UInt16? = data.count >= 18
             ? UInt16(data[16]) | (UInt16(data[17]) << 8)
             : nil
-        let legacyCounter: UInt8? = data.count >= 12 && data.count < 18
-            ? data[9]
-            : nil
+        let livenessCounter: UInt8? = data.count >= 12 ? data[9] : nil
 
         let meshID: String
         let hops: Int
@@ -910,7 +908,7 @@ extension BLEScanner: CBCentralManagerDelegate {
             measurementAge: measurementAge,
             producerBoot: producerBoot,
             producerSequence: producerSequence,
-            legacyCounter: legacyCounter,
+            livenessCounter: livenessCounter,
             battery: battery,
             hasIdentity: hasIdentity
         )

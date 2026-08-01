@@ -50,6 +50,7 @@ struct HRMHeartMeasurementFreshnessTests {
         preQuarantineObject.removeValue(forKey: "lastProducerProgressAt")
         preQuarantineObject.removeValue(forKey: "candidateBoot")
         preQuarantineObject.removeValue(forKey: "candidateSequence")
+        preQuarantineObject.removeValue(forKey: "candidateLivenessCounter")
         preQuarantineObject.removeValue(forKey: "candidateStartedAt")
         preQuarantineObject.removeValue(forKey: "candidateLastProgressAt")
         preQuarantineObject["retiredBoots"] = []
@@ -204,6 +205,7 @@ struct HRMHeartMeasurementFreshnessTests {
         var oldCandidateObject = try! JSONSerialization.jsonObject(with: encodedCandidate) as! [String: Any]
         oldCandidateObject.removeValue(forKey: "producerSequenceBits")
         oldCandidateObject.removeValue(forKey: "candidateSequenceBits")
+        oldCandidateObject.removeValue(forKey: "candidateLivenessCounter")
         let oldCandidateData = try! JSONSerialization.data(withJSONObject: oldCandidateObject)
         gapRecovery = try! JSONDecoder().decode(
             HRMHeartMeasurementFreshness.self,
@@ -245,6 +247,32 @@ struct HRMHeartMeasurementFreshnessTests {
         )
         require(update.receivedBPM == 0 && update.displayBPM == 0,
                 "periodic inactive liveness must confirm the newer zero generation")
+
+        var inactiveLivenessRebase = HRMHeartMeasurementFreshness()
+        _ = inactiveLivenessRebase.ingest(
+            rawBPM: 68, measurementAge: 0,
+            producerBoot: 6, producerSequence: 30, livenessCounter: 1,
+            receivedAt: start, staleAfter: 10
+        )
+        _ = inactiveLivenessRebase.ingest(
+            rawBPM: 0, measurementAge: nil,
+            producerBoot: 6, producerSequence: 31, livenessCounter: 2,
+            receivedAt: start.addingTimeInterval(20), staleAfter: 10
+        )
+        update = inactiveLivenessRebase.ingest(
+            rawBPM: 0, measurementAge: nil,
+            producerBoot: 6, producerSequence: 31, livenessCounter: 200,
+            receivedAt: start.addingTimeInterval(200), staleAfter: 10
+        )
+        require(update.receivedBPM == 68,
+                "an ambiguous half-range liveness jump must rebase, not publish")
+        update = inactiveLivenessRebase.ingest(
+            rawBPM: 0, measurementAge: nil,
+            producerBoot: 6, producerSequence: 31, livenessCounter: 201,
+            receivedAt: start.addingTimeInterval(211), staleAfter: 10
+        )
+        require(update.receivedBPM == 0,
+                "rebased inactive liveness must recover after a new full window")
 
         // Background delivery can be sparse. A forward candidate packet that
         // spans the whole stale window remains proof of a live producer even if

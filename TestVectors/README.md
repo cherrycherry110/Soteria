@@ -50,8 +50,9 @@ liveness counter.
   evaluation-only build.
   A producer-integration guard also requires every firmware state transition to
   advance the life-packet generation before clearing BPM outside ACTIVE, and
-  requires periodic inactive generations so a genuine static BPM zero can
-  recover after an app relaunch or stale receive gap.
+  requires periodic inactive liveness-counter refreshes so a genuine newer,
+  static BPM-zero generation can recover after an app relaunch or stale gap
+  without defeating sequence-based relay deduplication.
 
 - **`HRM-test-max17048.cpp`** — dependency-free host tests for the firmware's shared MAX17048
   decoding helpers:

@@ -64,9 +64,10 @@ reject as a duplicate. The one-byte boot field remains a random stream token,
 not an ordered epoch. The app therefore persists both accepted and candidate
 stream state: after a boot-token change or a stale receive gap, non-legacy
 vitals remain quarantined until the producer advances coherently for the full
-10-second display-staleness window. STANDBY and INJECT advance that generation
-on their existing low-rate ticks even while BPM remains zero, so a genuine
-inactive stream can complete quarantine. Frozen 12-byte packets use their
+10-second display-staleness window. STANDBY and INJECT refresh the existing
+liveness counter on their low-rate ticks even while BPM remains zero, so a
+genuine newer inactive generation can complete quarantine without turning each
+tick into a new relay generation. Frozen 12-byte packets use their
 8-bit liveness counter with half-range rollover ordering; stale presentation is
 also recomputed before restored rows are first published. This policy covers
 the product's bounded natural relay/OS queueing model (`RELAY_STALE_MS` is 2

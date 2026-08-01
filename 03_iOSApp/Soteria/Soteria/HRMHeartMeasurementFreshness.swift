@@ -32,6 +32,7 @@ struct HRMHeartMeasurementFreshness: Codable, Equatable {
     private var candidateBoot: UInt8?
     private var candidateSequence: UInt16?
     private var candidateSequenceBits: UInt8?
+    private var candidateLivenessCounter: UInt8?
     private var candidateStartedAt: Date?
     private var candidateLastProgressAt: Date?
 
@@ -46,6 +47,7 @@ struct HRMHeartMeasurementFreshness: Codable, Equatable {
         candidateBoot = nil
         candidateSequence = nil
         candidateSequenceBits = nil
+        candidateLivenessCounter = nil
         candidateStartedAt = nil
         candidateLastProgressAt = nil
     }
@@ -55,7 +57,7 @@ struct HRMHeartMeasurementFreshness: Codable, Equatable {
         measurementAge: Int?,
         producerBoot: UInt8?,
         producerSequence: UInt16?,
-        legacyCounter: UInt8? = nil,
+        livenessCounter: UInt8? = nil,
         receivedAt: Date,
         staleAfter: TimeInterval
     ) -> HRMHeartMeasurementUpdate {
@@ -63,7 +65,7 @@ struct HRMHeartMeasurementFreshness: Codable, Equatable {
             measurementAge: measurementAge,
             producerBoot: producerBoot,
             producerSequence: producerSequence,
-            legacyCounter: legacyCounter,
+            livenessCounter: livenessCounter,
             receivedAt: receivedAt,
             staleAfter: staleAfter
         )
@@ -122,15 +124,25 @@ struct HRMHeartMeasurementFreshness: Codable, Equatable {
         measurementAge: Int?,
         producerBoot newBoot: UInt8?,
         producerSequence newSequence: UInt16?,
-        legacyCounter: UInt8?,
+        livenessCounter: UInt8?,
         receivedAt: Date,
         staleAfter: TimeInterval
     ) -> Bool {
         let packet: PacketCursor?
         if let newBoot, let newSequence {
-            packet = PacketCursor(boot: newBoot, sequence: newSequence, bits: 16)
-        } else if let legacyCounter {
-            packet = PacketCursor(boot: nil, sequence: UInt16(legacyCounter), bits: 8)
+            packet = PacketCursor(
+                boot: newBoot,
+                sequence: newSequence,
+                bits: 16,
+                livenessCounter: livenessCounter
+            )
+        } else if let livenessCounter {
+            packet = PacketCursor(
+                boot: nil,
+                sequence: UInt16(livenessCounter),
+                bits: 8,
+                livenessCounter: nil
+            )
         } else {
             packet = nil
         }
@@ -201,18 +213,33 @@ struct HRMHeartMeasurementFreshness: Codable, Equatable {
 
         let progressGap = receivedAt.timeIntervalSince(previousProgressAt)
         guard progressGap >= 0 else { return false }
-        guard packet.isStrictlyNewer(than: candidate) else {
+        let generationAdvanced = packet.isStrictlyNewer(than: candidate)
+        let livenessAdvanced = packet.hasNewerLiveness(than: candidate)
+        guard generationAdvanced || livenessAdvanced else {
+            if candidate.livenessCounter == nil,
+               let livenessCounter = packet.livenessCounter,
+               packet.sequence == candidate.sequence {
+                // A snapshot from before inactive liveness persistence needs a
+                // baseline first; it still must observe another forward value.
+                candidateLivenessCounter = livenessCounter
+                return false
+            }
             // A duplicate must not restart quarantine. A backwards half-range
             // jump can be a genuine stream that advanced beyond a persisted
             // 8/16-bit cursor during a long suspension; rebase and demand a new
             // full window instead of wedging forever.
-            if packet.sequence != candidate.sequence {
+            let livenessChanged = packet.sequence == candidate.sequence
+                && packet.livenessCounter != nil
+                && candidate.livenessCounter != nil
+                && packet.livenessCounter != candidate.livenessCounter
+            if packet.sequence != candidate.sequence || livenessChanged {
                 startCandidate(packet, receivedAt: receivedAt)
             }
             return false
         }
 
         candidateSequence = packet.sequence
+        candidateLivenessCounter = packet.livenessCounter
         candidateLastProgressAt = receivedAt
         guard Self.clampedElapsed(from: startedAt, to: receivedAt) >= staleAfter else {
             return false
@@ -249,6 +276,7 @@ struct HRMHeartMeasurementFreshness: Codable, Equatable {
         candidateBoot = packet.boot
         candidateSequence = packet.sequence
         candidateSequenceBits = packet.bits
+        candidateLivenessCounter = packet.livenessCounter
         candidateStartedAt = receivedAt
         candidateLastProgressAt = receivedAt
     }
@@ -257,6 +285,7 @@ struct HRMHeartMeasurementFreshness: Codable, Equatable {
         candidateBoot = nil
         candidateSequence = nil
         candidateSequenceBits = nil
+        candidateLivenessCounter = nil
         candidateStartedAt = nil
         candidateLastProgressAt = nil
     }
@@ -264,13 +293,23 @@ struct HRMHeartMeasurementFreshness: Codable, Equatable {
     private var currentCursor: PacketCursor? {
         guard let producerSequence else { return nil }
         let bits = producerSequenceBits ?? (producerBoot == nil ? 8 : 16)
-        return PacketCursor(boot: producerBoot, sequence: producerSequence, bits: bits)
+        return PacketCursor(
+            boot: producerBoot,
+            sequence: producerSequence,
+            bits: bits,
+            livenessCounter: nil
+        )
     }
 
     private var candidateCursor: PacketCursor? {
         guard let candidateSequence else { return nil }
         let bits = candidateSequenceBits ?? (candidateBoot == nil ? 8 : 16)
-        return PacketCursor(boot: candidateBoot, sequence: candidateSequence, bits: bits)
+        return PacketCursor(
+            boot: candidateBoot,
+            sequence: candidateSequence,
+            bits: bits,
+            livenessCounter: candidateLivenessCounter
+        )
     }
 
     private mutating func observeUnsequencedLegacy(
@@ -332,6 +371,7 @@ struct HRMHeartMeasurementFreshness: Codable, Equatable {
         let boot: UInt8?
         let sequence: UInt16
         let bits: UInt8
+        let livenessCounter: UInt8?
 
         func isSameStream(as other: PacketCursor) -> Bool {
             bits == other.bits && (bits == 8 || boot == other.boot)
@@ -346,6 +386,16 @@ struct HRMHeartMeasurementFreshness: Codable, Equatable {
             }
             let delta = sequence &- other.sequence
             return delta != 0 && delta < 0x8000
+        }
+
+        func hasNewerLiveness(than other: PacketCursor) -> Bool {
+            guard bits == 16,
+                  isSameStream(as: other),
+                  sequence == other.sequence,
+                  let livenessCounter,
+                  let otherCounter = other.livenessCounter else { return false }
+            let delta = livenessCounter &- otherCounter
+            return delta != 0 && delta < 0x80
         }
     }
 }
