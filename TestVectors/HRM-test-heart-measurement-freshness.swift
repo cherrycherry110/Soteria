@@ -439,6 +439,80 @@ struct HRMHeartMeasurementFreshnessTests {
         require(legacyFresh.bpm == 73,
                 "recent valid legacy BPM must remain visible during migration")
 
+        // A persisted wall-clock timestamp in the future can result from a clock
+        // correction or a snapshot written while the clock was wrong. It must
+        // fail closed rather than preserving a stale BPM or malfunction state.
+        let future = restoreNow.addingTimeInterval(3_600)
+        var futureBPM = HRMHeartMeasurementFreshness()
+        _ = futureBPM.ingest(
+            rawBPM: 93, measurementAge: 0,
+            producerBoot: 8, producerSequence: 1,
+            receivedAt: future, staleAfter: 10
+        )
+        let restoredFutureBPM = try! JSONDecoder().decode(
+            HRMHeartMeasurementFreshness.self,
+            from: JSONEncoder().encode(futureBPM)
+        )
+        require(
+            restoredFutureBPM.presentation(at: restoreNow, staleAfter: 10).displayBPM == 0,
+            "clock rollback must hide a persisted BPM timestamped in the future"
+        )
+
+        var futureFault = HRMHeartMeasurementFreshness()
+        _ = futureFault.ingest(
+            rawBPM: 255, measurementAge: nil,
+            producerBoot: 8, producerSequence: 1,
+            receivedAt: future, staleAfter: 10
+        )
+        let restoredFutureFault = try! JSONDecoder().decode(
+            HRMHeartMeasurementFreshness.self,
+            from: JSONEncoder().encode(futureFault)
+        )
+        require(
+            restoredFutureFault.presentation(at: restoreNow, staleAfter: 10).displayBPM == 0,
+            "clock rollback must hide a persisted malfunction timestamped in the future"
+        )
+
+        // A future-dated ambiguous candidate must rebase on the first packet at
+        // the corrected clock and then prove two forward observations across a
+        // new full stale window; otherwise recovery wedges until wall time catches up.
+        var rollbackRecovery = HRMHeartMeasurementFreshness()
+        _ = rollbackRecovery.ingest(
+            rawBPM: 70, measurementAge: 0,
+            producerBoot: 1, producerSequence: 1,
+            receivedAt: future, staleAfter: 10
+        )
+        _ = rollbackRecovery.ingest(
+            rawBPM: 82, measurementAge: 0,
+            producerBoot: 2, producerSequence: 1,
+            receivedAt: future.addingTimeInterval(1), staleAfter: 10
+        )
+        rollbackRecovery = try! JSONDecoder().decode(
+            HRMHeartMeasurementFreshness.self,
+            from: JSONEncoder().encode(rollbackRecovery)
+        )
+        update = rollbackRecovery.ingest(
+            rawBPM: 82, measurementAge: 0,
+            producerBoot: 2, producerSequence: 2,
+            receivedAt: restoreNow, staleAfter: 10
+        )
+        require(update.displayBPM == 0,
+                "rollback rebase packet must remain quarantined")
+        update = rollbackRecovery.ingest(
+            rawBPM: 82, measurementAge: 0,
+            producerBoot: 2, producerSequence: 3,
+            receivedAt: restoreNow.addingTimeInterval(5), staleAfter: 10
+        )
+        require(update.displayBPM == 0,
+                "first post-rollback progress must remain quarantined")
+        update = rollbackRecovery.ingest(
+            rawBPM: 82, measurementAge: 0,
+            producerBoot: 2, producerSequence: 4,
+            receivedAt: restoreNow.addingTimeInterval(10), staleAfter: 10
+        )
+        require(update.displayBPM == 82,
+                "post-rollback stream must recover after a new full confirmation window")
+
         print("HRM heart measurement freshness: PASS")
     }
 }
