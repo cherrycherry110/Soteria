@@ -45,8 +45,11 @@ struct DiscoveredBand: Identifiable, Codable {
     var bpm: Int                // 1..254 = reading, 0 = waiting / stale, 255 = sensor malfunction
     var bpmUpdatedAt: Date?     // when bpm was last refreshed with a real (1..254) reading
     var lastBeatTime: Date?     // compatibility field name: wall-clock estimate of the last
-                                // completed HR measurement; the 23-byte packet restores full age
-    var lastReceivedBpm: Int    // RAW BPM byte from the most recent adv packet
+                                // completed HR measurement, derived from transmitted age
+    // Producer-generation cursor + original anchor. Persisting this prevents a
+    // delayed relay duplicate after app relaunch from reviving a stale BPM.
+    var heartFreshness: HRMHeartMeasurementFreshness? = nil
+    var lastReceivedBpm: Int    // most recent raw wire value even when display freshness hides it
                                 // (0 / 1..254 / 255), frozen in place when the
                                 // band goes unreachable.
     var hasIdentity: Bool       // mirrored from the adv id-present byte

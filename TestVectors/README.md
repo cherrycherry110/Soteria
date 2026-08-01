@@ -6,6 +6,12 @@ firmware builders (`01_Band_nRF52/src/main.cpp`), the two iOS scanners (`BLEScan
 single shared truth those implementations are checked against, so packet-layout drift fails a
 test instead of surfacing as a garbled fleet.
 
+`HRM-test-heart-measurement-freshness.swift` compiles together with the app's
+dependency-free freshness state machine on the macOS CI runner. It verifies
+that duplicate and out-of-order BLE generations cannot revive stale BPM,
+sequence rollover remains forward progress, a genuine age reset is accepted,
+and wire BPM `0` clears a visible reading immediately.
+
 - **`ble_contract_vectors.json`** — golden packets, one per interesting case (all three magics,
   legacy 12-byte, current 23-byte full measurement age including an hours-old relayed value,
   sentinel BPM/battery values, relayed hops, fragment first/last, BNDN

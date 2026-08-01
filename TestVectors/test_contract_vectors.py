@@ -862,6 +862,7 @@ def test_hr_minute_duty_cycle_and_measurement_age_guards():
     firmware = (HERE.parent / "01_Band_nRF52" / "src" / "main.cpp").read_text()
     row = (HERE.parent / "03_iOSApp" / "Soteria" / "Soteria" / "BandRow.swift").read_text()
     scanner = (HERE.parent / "03_iOSApp" / "Soteria" / "Soteria" / "BLEScanner.swift").read_text()
+    freshness = (HERE.parent / "03_iOSApp" / "Soteria" / "Soteria" / "HRMHeartMeasurementFreshness.swift").read_text()
 
     assert "#define HR_MEASUREMENT_PERIOD_MS 60000" in firmware
     assert "#define HR_MEASUREMENT_WINDOW_MS 10000" in firmware
@@ -869,12 +870,17 @@ def test_hr_minute_duty_cycle_and_measurement_age_guards():
     assert "hr_measurement_schedule.finishWindow();" in firmware
     assert "hr_pause_sampling();" in firmware
 
-    # Repeated adverts carry the last BPM while the sensor rests. Freshness must
-    # therefore be anchored to the transmitted measurement age, not packet time.
-    assert "band.bpmUpdatedAt = measurementAge.map" in scanner
-    assert "let bpmIsFresh = measurementAge.map" in scanner
-    assert "band.bpm = bpmIsFresh ? rawBpm : 0" in scanner
-    assert "now.addingTimeInterval(-TimeInterval($0))" in scanner
+    # Repeated adverts carry the last BPM while the sensor rests. Persist the
+    # producer cursor and original anchor; packet receipt alone may not refresh it.
+    assert "producerBoot: parsed.producerBoot" in scanner
+    assert "producerSequence: parsed.producerSequence" in scanner
+    assert "let producerBoot: UInt8? = data.count >= 18 ? data[15] : nil" in scanner
+    assert "UInt16(data[16]) | (UInt16(data[17]) << 8)" in scanner
+    assert "let delta = sequence &- currentSequence" in freshness
+    assert "guard delta != 0 else { return false }" in freshness
+    assert "guard delta < 0x8000 else { return false }" in freshness
+    assert "lastBeatTime = min(existing, candidate)" in freshness
+    assert "displayBPM = 0" in freshness
     assert "band.bpmUpdatedAt = now\n" not in scanner
 
     # Every current mesh BAND packet carries the uncapped age so a fresh app
@@ -886,8 +892,6 @@ def test_hr_minute_duty_cycle_and_measurement_age_guards():
     assert "hr_measurement_clock.observe(now);" in firmware
     assert "hr_age_s=%lu" in firmware
     assert "if data.count >= 23" in scanner
-    assert "hasFullMeasurementAge: data.count >= 23" in scanner
-    assert "if hasFullMeasurementAge || age < 254 || band.lastBeatTime == nil" in scanner
     assert "UInt32(data[22]) << 24" in scanner
     assert "raw == UInt32.max ? nil : Int(raw)" in scanner
 

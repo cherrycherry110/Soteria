@@ -184,7 +184,6 @@ static constexpr uint16_t PIEZO_PWM_HALF = PIEZO_PWM_TOP / 2;
 #elif defined(BAND_ACTIVE_BUZZER_PIN)
 #define FEEDBACK_PIN BAND_ACTIVE_BUZZER_PIN
 #define FEEDBACK_MODE "active-buzzer-dc"
-static constexpr uint32_t FEEDBACK_PWM_TOKEN = 0x5A554241u;  // "ABUZ"
 #else
 #define FEEDBACK_PIN LED_PIN
 #define FEEDBACK_MODE "development-led"
@@ -192,6 +191,7 @@ static constexpr uint32_t FEEDBACK_PWM_TOKEN = 0x44454C53u;  // "SLED"
 #endif
 
 static int last_feedback = -1;
+#if !defined(BAND_ACTIVE_BUZZER_PIN)
 static HardwarePWM *feedback_pwm = nullptr;
 
 static void feedback_release_pwm() {
@@ -223,6 +223,7 @@ static bool feedback_acquire_pwm() {
   }
   return false;
 }
+#endif
 
 static void feedback_apply(int intensity) {
   intensity = constrain(intensity, 0, 255);

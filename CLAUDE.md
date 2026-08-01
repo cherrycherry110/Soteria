@@ -344,8 +344,9 @@ a second usbmodem device attached — plug in one at a time, or pass `--upload-p
   its own receptions into a published `meshEdges` graph (rebuilt 1 Hz, 15 s edge staleness); the
   `MeshMapView` topology UI was removed in v4.6, but the graph stays live for the people report and
   mesh-assisted survey placement.
-- **M5 pending** — light sleep, tiered SOS (beacon vs engaged), burst HR. M6 scans even in STANDBY
-  (wake sniff ~8 %); the standby-µA win needs duty tuning + measurement (the Adafruit core's
+- **M5 pending** — light sleep, tiered SOS (beacon vs engaged), and HR_INT-driven sleep during
+  acquisition. The bounded one-minute HR duty cycle is implemented. M6 scans even in STANDBY
+  (wake sniff ~8 %); the standby-µA win still needs duty tuning + measurement (the Adafruit core's
   tickless idle already gates the CPU during `delay()` via `sd_app_evt_wait()`).
 
 ### Mesh: SOS wake-flood + vitals relay (M6/M7)

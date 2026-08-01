@@ -157,7 +157,8 @@ skin
 - Charge status from /CHG (`CHG_STAT`, active-low open-drain) + VBUS detect.
 - UICR: REGOUT0 = 3.3 V + REG0 DC/DC enable (VSYS feeds VDDH); verify the Adafruit core runs
   LFCLK from the external crystal.
-- Later (M5): burst HR driven by HR_INT — the hardware hook is already on this board.
+- Later (M5): use HR_INT to wake the MCU during acquisition instead of polling; the
+  one-minute bounded HR duty cycle already exists, and the hardware hook is on this board.
 
 ## Open items / risks
 
@@ -167,8 +168,9 @@ skin
 - **Solar path has no temperature guard** (BQ25570 doesn't do NTC). Mitigation: harvest currents
   are tiny (≤ ~15 mA peak full sun) and VBAT_OV caps at 4.2 V; the risky fast path (USB) is
   NTC-guarded. Document as an accepted rev A limitation.
-- **Buzzer loudness**: direct FET drive gives ~70 dB class. If find-me needs more, a parallel
-  inductor (resonant boost) is a one-part upgrade — the L2 footprint is in the rev A schematic.
+- **Buzzer output:** installed SPL and any need for resonant boost remain unverified. Measure the
+  final transducer, driver, enclosure, mounting, body loading, and battery range before selecting
+  or adding a boost network; the unpopulated L2 footprint is not an approved loudness upgrade.
 - **Module is not an LCSC part** — hand-reflow plan above, or JLCPCB global-parts sourcing.
 - **LIR3048 cycle life ~300** — fine for a device that mostly floats on solar top-up; note in
   thesis.

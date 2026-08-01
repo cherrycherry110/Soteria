@@ -328,7 +328,8 @@ final class BLEScanner: NSObject, ObservableObject {
                         isEmergency: Bool,
                         rawBpm: Int,
                         measurementAge: Int?,
-                        hasFullMeasurementAge: Bool,
+                        producerBoot: UInt8?,
+                        producerSequence: UInt16?,
                         battery: Int?,
                         hasIdentity: Bool) {
         let now = Date()
@@ -356,42 +357,27 @@ final class BLEScanner: NSObject, ObservableObject {
         band.isReachable = true
         band.isLost = false
         band.lastSeen = now
-        band.lastReceivedBpm = rawBpm
         band.hasIdentity = hasIdentity
         band.canConnect = peripheralForMesh[mesh] != nil
         // nil is meaningful: firmware publishes 0xFF after stale/failed gauge
         // reads, so replace any previous percentage instead of retaining it.
         band.battery = battery
 
-        if let age = measurementAge {
-            if hasFullMeasurementAge || age < 254 || band.lastBeatTime == nil {
-                band.lastBeatTime = now.addingTimeInterval(-TimeInterval(age))
-            }
-        } else {
-            band.lastBeatTime = nil
-        }
-
-        switch rawBpm {
-        case bandBpmMalfunction:
-            band.bpm = bandBpmMalfunction
-            band.bpmUpdatedAt = nil
-        case 1...254:
-            // A duty-cycled band repeats its last completed BPM while the
-            // MAX30102 rests. Anchor freshness to measurement age, not packet
-            // arrival, or every repeated advert would make an old reading look
-            // newly sampled or briefly republish it between 1 Hz stale checks.
-            let bpmIsFresh = measurementAge.map {
-                TimeInterval($0) < Self.bpmStaleAfter
-            } ?? false
-            band.bpm = bpmIsFresh ? rawBpm : 0
-            band.bpmUpdatedAt = measurementAge.map {
-                now.addingTimeInterval(-TimeInterval($0))
-            }
-        default:    // 0
-            if band.bpm == bandBpmMalfunction {
-                band.bpm = 0
-            }
-        }
+        var freshness = band.heartFreshness
+            ?? HRMHeartMeasurementFreshness(lastBeatTime: band.lastBeatTime)
+        let heart = freshness.ingest(
+            rawBPM: rawBpm,
+            measurementAge: measurementAge,
+            producerBoot: producerBoot,
+            producerSequence: producerSequence,
+            receivedAt: now,
+            staleAfter: Self.bpmStaleAfter
+        )
+        band.heartFreshness = freshness
+        band.lastReceivedBpm = heart.receivedBPM
+        band.lastBeatTime = heart.lastBeatTime
+        band.bpm = heart.displayBPM
+        band.bpmUpdatedAt = heart.bpmUpdatedAt
 
         // Identity is only readable over a direct GATT connection in ACTIVE.
         // Reset the cached identity (and the retry clock) on any emergency
@@ -820,7 +806,8 @@ extension BLEScanner: CBCentralManagerDelegate {
                         isEmergency: parsed.isEmergency,
                         rawBpm: parsed.bpm,
                         measurementAge: parsed.measurementAge,
-                        hasFullMeasurementAge: parsed.hasFullMeasurementAge,
+                        producerBoot: parsed.producerBoot,
+                        producerSequence: parsed.producerSequence,
                         battery: parsed.battery,
                         hasIdentity: parsed.hasIdentity)
         }
@@ -843,7 +830,8 @@ extension BLEScanner: CBCentralManagerDelegate {
         let isEmergency: Bool
         let bpm: Int
         let measurementAge: Int?
-        let hasFullMeasurementAge: Bool
+        let producerBoot: UInt8?
+        let producerSequence: UInt16?
         let battery: Int?
         let hasIdentity: Bool
     }
@@ -872,6 +860,10 @@ extension BLEScanner: CBCentralManagerDelegate {
             return Int(raw)
         }()
         let hasIdentity: Bool = data.count >= 12 && data[11] != 0
+        let producerBoot: UInt8? = data.count >= 18 ? data[15] : nil
+        let producerSequence: UInt16? = data.count >= 18
+            ? UInt16(data[16]) | (UInt16(data[17]) << 8)
+            : nil
 
         let meshID: String
         let hops: Int
@@ -894,7 +886,8 @@ extension BLEScanner: CBCentralManagerDelegate {
             isEmergency: data[6] == 0x01,
             bpm: Int(data[7]),
             measurementAge: measurementAge,
-            hasFullMeasurementAge: data.count >= 23,
+            producerBoot: producerBoot,
+            producerSequence: producerSequence,
             battery: battery,
             hasIdentity: hasIdentity
         )

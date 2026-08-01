@@ -1,7 +1,9 @@
 # Conservative battery optimization pass
 
-Date: 2026-07-30  
-Status: source/build and adversarial-review gates pass; exact candidate flashed and baseline-verified; physical fault injection remains required before deployment.
+Date: 2026-07-30; current-candidate update: 2026-08-01
+Status: the preserved 2026-07-30 artifact was flashed and baseline-verified. The later branch
+candidate is a separate, unflashed source/build candidate; physical fault injection and device
+validation remain required before deployment.
 
 ## Recovery checkpoint
 
@@ -41,7 +43,7 @@ Local belt-and-suspenders records of the original index/worktree distinction are
 3. **Deduplicate automatic identity reads.** The same peripheral cannot accumulate repeated reads while an earlier read is in flight or queued.
 4. **Preserve callback safety.** Independent review identified forced in-flight preemption as unsafe because CoreBluetooth callbacks have no operation-generation token. That preemption was removed. The current operation retains its existing six-second bound; queued wake operations still take priority afterward.
 5. **Stop the no-op AR poller in pedometer mode.** The 10 Hz pose task now exists only while ARKit is the active pose source and is cancelled if AR fails over to pedometer localization. Pedometer, motion, heading/location, RSSI intake, solving, persistence, and survey continuity are unchanged.
-6. **Clear stale and malformed battery telemetry.** Both app scanners now treat any non-percentage byte (`101...255`, including the firmware's `0xFF` sentinel) as unknown and replace any previous percentage with `nil`; the battery label is therefore hidden after a confirmed gauge outage instead of displaying stale or impossible SOC indefinitely.
+6. **Clear stale and malformed battery telemetry.** Both app scanners now treat any non-percentage byte (`101...255`, including the firmware's `0xFF` sentinel) as unknown and replace any previous percentage with `nil`; the UI then shows the empty-battery warning affordance instead of stale or impossible SOC.
 
 Build metadata for that pass was `BETA 1.14.5`.
 
