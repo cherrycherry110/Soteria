@@ -1,0 +1,13 @@
+# Auto detect text files and perform LF normalization
+* text=auto
+
+# Field-survey data: never rewrite line endings (byte-stable across platforms)
+*.jsonl -text
+
+# Xcode project files: exempt from EOL normalization
+*.pbxproj -text
+*.xcscheme -text
+
+# Binaries: never treat as text
+*.png binary
+*.pages binary

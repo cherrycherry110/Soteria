@@ -1,0 +1,4 @@
+(sym_lib_table
+  (version 7)
+  (lib (name "SoteriaBand")(type "KiCad")(uri "${KIPRJMOD}/SoteriaBand.kicad_sym")(options "")(descr "Soteria Band rev A parts"))
+)

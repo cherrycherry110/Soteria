@@ -1,0 +1,63 @@
+name: HRM iOS build verification
+
+# Manual-only to keep private-repository macOS usage deliberate and bounded.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hrm-ios-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build Soteria
+    runs-on: macos-26
+    timeout-minutes: 15
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer
+
+    steps:
+      - name: Check out repository
+        # actions/checkout v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Test heart-measurement freshness
+        working-directory: 03_iOSApp/Soteria
+        run: |
+          xcrun swiftc \
+            Soteria/HRMHeartMeasurementFreshness.swift \
+            Soteria/BandModels.swift \
+            ../../TestVectors/HRM-test-heart-measurement-freshness.swift \
+            -o "$RUNNER_TEMP/HRM-test-heart-measurement-freshness"
+          "$RUNNER_TEMP/HRM-test-heart-measurement-freshness"
+
+      - name: Test identity encoding (D3, blood type removed)
+        working-directory: 03_iOSApp/Soteria
+        run: |
+          xcrun swiftc \
+            Soteria/IdentityDraft.swift \
+            Soteria/BandModels.swift \
+            Soteria/HRMHeartMeasurementFreshness.swift \
+            ../../TestVectors/HRM-test-identity-draft.swift \
+            -o "$RUNNER_TEMP/HRM-test-identity-draft"
+          "$RUNNER_TEMP/HRM-test-identity-draft"
+
+      - name: Build for iOS Simulator
+        working-directory: 03_iOSApp/Soteria
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -project Soteria.xcodeproj \
+            -scheme Soteria \
+            -configuration Debug \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            CODE_SIGNING_ALLOWED=NO
