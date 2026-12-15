@@ -27,8 +27,10 @@
 # --- Machine-local Claude Code settings ---
 .claude/settings.local.json
 
-# --- OS / Dropbox noise ---
+# --- OS / Dropbox / Filen noise ---
 .DS_Store
+._*
+.fuse_hidden*
 desktop.ini
 Icon?
 .dropbox
