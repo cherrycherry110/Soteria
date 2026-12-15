@@ -99,6 +99,7 @@
 #include "HRM-HeartMeasurementSchedule.h"
 #include "HRM-TestToneWindow.h"
 #include "HRM-UsbPowerChime.h"
+#include "HRM-InjectChime.h"
 #include "HRM-heart-sensor-health.h"
 #include "HRM-LowBatteryWarning.h"
 #include "HRM-max17048.h"
@@ -185,7 +186,7 @@ using namespace Adafruit_LittleFS_Namespace;
 
 #define LED_PIN            24    // nRF P0.15 on the development board
 #define LED_DIM_LEVEL      10    // ACTIVE steady dim: ~4% on-intensity (of 255)
-#define LED_STROBE_HALF_MS 50    // INJECT strobe/chirp: 10 Hz
+#define LED_STROBE_HALF_MS 50    // INJECT strobe, dev-LED build only: 10 Hz
 
 #if defined(BAND_PIEZO_PIN)
 #define FEEDBACK_PIN BAND_PIEZO_PIN
@@ -340,6 +341,8 @@ static volatile uint32_t test_tone_request_generation = 0;
 static hrm::TestToneWindow test_tone_window;
 // USB plug/unplug chime (x3 / x2), fed from loop() by usb_power_poll().
 static hrm::UsbPowerChime usb_chime;
+// INJECT entry (x1) / exit (x2) cue, fed from apply_state().
+static hrm::InjectChime inject_chime;
 
 // State-change requests. band_state is written ONLY by loop(); the BLE-task
 // callbacks (a GATT command write, the wake-flood in scan_cb) set one of these
@@ -2585,7 +2588,12 @@ static void sos_tier_update(uint32_t now)
 // ---- State application -------------------------------------------------------
 static void apply_state()
 {
+    const band_state_t prev_state = applied_state;
     applied_state = band_state;
+    // One beep into INJECT, two out of it. An advert refresh re-applying the
+    // same state is no transition; boot (0xFF) never starts in INJECT.
+    inject_chime.transition(millis(), prev_state == BAND_INJECT,
+                            band_state == BAND_INJECT);
 
     if (band_state == BAND_ACTIVE) {
         sos_reset_inhibit = false;
@@ -2715,6 +2723,10 @@ static void feedback_update()
     // explicit commands above and runs out on its own clock underneath them.
     const bool usb_chime_on = usb_chime.update(now);
     const bool usb_chime_active = usb_chime.active();
+    // INJECT entry/exit cue: same standing as the USB chime (an answer to an
+    // operator action), so it also plays on the way into SOS.
+    const bool inject_chime_on = inject_chime.update(now);
+    const bool inject_chime_active = inject_chime.active();
 
     // Decode first: offset 10 carries the estimate offset when the gauge is
     // down, and the warning thresholds are plain percentages.
@@ -2725,7 +2737,8 @@ static void feedback_update()
         battery_pct != MFR_BATTERY_UNKNOWN,
         battery_pct,
         state == BAND_ACTIVE,
-        find_me_active || test_tone_active || usb_chime_active);
+        find_me_active || test_tone_active || usb_chime_active ||
+            inject_chime_active);
 
     if (test_tone_active) {
         feedback_apply(255);
@@ -2741,6 +2754,12 @@ static void feedback_update()
         // Own the gaps too, as the battery burst does: the INJECT strobe must
         // not fill them and blur three beeps into one.
         feedback_apply(usb_chime_on ? 255 : 0);
+        return;
+    }
+
+    if (inject_chime_active) {
+        // Own the gaps so the two exit beeps stay two distinct beeps.
+        feedback_apply(inject_chime_on ? 255 : 0);
         return;
     }
 
@@ -2765,8 +2784,15 @@ static void feedback_update()
 #endif
             break;
         case BAND_INJECT: {
+#if defined(BAND_PIEZO_PIN) || defined(BAND_ACTIVE_BUZZER_PIN)
+            // Silent for the rest of INJECT (user request, 2026-12-15): the
+            // entry/exit chime above is the only cue. The old 10 Hz strobe
+            // beeped non-stop for the whole injection.
+            feedback_apply(0);
+#else
             const bool on = ((now / LED_STROBE_HALF_MS) & 1U) == 0U;
             feedback_apply(on ? 255 : 0);
+#endif
             break;
         }
     }
@@ -3372,8 +3398,9 @@ void loop()
     usb_power_poll();
     feedback_update();
 
-    // Poll fast (5 ms) only where latency matters: INJECT's 10 Hz strobe, an
-    // in-flight feedback command, USB chime or low-battery burst, a relay
+    // Poll fast (5 ms) only where latency matters: INJECT (GATT setup; the
+    // dev-LED build's 10 Hz strobe), an in-flight feedback command, USB or
+    // INJECT chime or low-battery burst, a relay
     // train's backoff timing, or an open HR measurement window (which drains
     // the FIFO on a 20 ms gate). An otherwise idle ACTIVE band relaxes to
     // 20 ms — SOS is where the 96 h budget is spent, and nothing there needs
@@ -3385,7 +3412,8 @@ void loop()
     // CPU inside delay() via sd_app_evt_wait(), so a longer delay IS the
     // light sleep (CH-20).
     const bool feedback_busy = find_me_window.active() || test_tone_window.active() ||
-                               usb_chime.active() || low_battery_warning.burstActive();
+                               usb_chime.active() || inject_chime.active() ||
+                               low_battery_warning.burstActive();
     uint32_t poll_ms;
     if (band_state == BAND_STANDBY && !feedback_busy)            poll_ms = 100;
     else if (band_state == BAND_ACTIVE && !feedback_busy &&

@@ -109,7 +109,7 @@ avoided, and P0.00/P0.01 carry the 32.768 kHz crystal). Signals:
 |---|---|---|---|
 | SDA, SCL | P0.24, P0.22 | I²C bus @ 400 kHz | Shared: MAX30102 + MAX17048. Pull-ups 4.7 k to nRF 3V3. MAX30102 I²C pins are 6 V-tolerant ✓; MAX17048 resolved at capture: fixed V_IH 1.4 V, pins 6 V-tolerant → safe on the 3.3 V bus. |
 | HR_INT | P0.20 | in | MAX30102 INT (FIFO-almost-full) — wired NOW so the M5 burst-HR/light-sleep work never needs a respin. |
-| BUZZ | P0.13 | out (PWM) | Gate of the piezo N-FET. Firmware's LED PWM code re-targets here: find-me blink → 4 kHz beep pattern, INJECT strobe → chirp. |
+| BUZZ | P0.13 | out (PWM) | Gate of the piezo N-FET. Firmware's LED PWM code re-targets here: find-me blink → 4 kHz beep pattern, INJECT → one beep on entry, two on exit (no continuous chirp since 2026-12-15). |
 | CHG_STAT | P0.17 | in | BQ21040 open-drain /CHG (pin 3). With VBUS = full charge-present/charging status. |
 | USB D+/D−, VBUS | module USB pins | — | Straight to module USB pins through the ESD array. VBUS also = charge-present detect. |
 | SWDIO, SWCLK, RESET | — | — | TC2030 pads, bottom side. |

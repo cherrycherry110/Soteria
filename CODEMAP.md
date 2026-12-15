@@ -91,6 +91,8 @@ Supporting files are safety-critical, not generated:
   suppression, actuator arbitration, and rollover-safe host-tested deadlines.
 - `HRM-UsbPowerChime.h` — debounced VBUS level tracker and the USB plug (×3) / unplug (×2) chime,
   including the across-reboot decision from the persisted `/usb` marker and the reset reason.
+- `HRM-InjectChime.h` — INJECT entry (×1) / exit (×2) beep cue, fed by `apply_state()`; buzzer
+  builds are otherwise silent in INJECT.
 - `HRM-twim-timeout.h` — rollover-safe/immediate deadline arithmetic, the fake-register-tested terminal finalizer (including SUSPENDED→RESUME→STOP), and safe receive-length bounds.
 - `HRM-Wire-timeout.cpp` — complete bounded `TwoWire` override for every MAX17048/MAX30102
   shared-bus transaction; derived from the pinned Adafruit nRF52 core source.

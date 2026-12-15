@@ -19,7 +19,7 @@
 //  The band has three states (broadcast in the adv state byte):
 //    STANDBY (0x00) — radio asleep, ~3 s adv. Identity writes work but the
 //                     connection takes seconds to establish.
-//    INJECT  (0x02) — radio hot for setup. Fast adv, LED strobe, no HR sensor.
+//    INJECT  (0x02) — radio hot for setup. Fast adv, no HR sensor; buzzer beeps once in, twice out.
 //                     The band auto-returns to STANDBY after a successful
 //                     write, or after a 10 min idle timeout.
 //    ACTIVE  (0x01) — full rescue mode (SOS). Identity writes are REFUSED

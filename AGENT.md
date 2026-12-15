@@ -91,7 +91,7 @@ Three states, broadcast in the manufacturer-data state byte:
 |----------|------|--------------|-------------|-----------|----------------|
 | STANDBY  | 0x00 | 3000 ms      | off         | shutdown  | accepted |
 | ACTIVE   | 0x01 | 100 ms **ENGAGED**, 400 ms **BEACON** (see tiered SOS) | silent on buzzer builds; steady dim on the dev-LED build | ≤10 s measurement window every **600 s** (≤15 s while confirming a sub-30 BPM pulse); shutdown between windows | **refused** (SOS lockout) |
-| INJECT   | 0x02 | 100 ms       | fast strobe | shutdown  | accepted |
+| INJECT   | 0x02 | 100 ms       | buzzer builds: one beep on entry, two on exit, silent in between; dev-LED build: fast strobe | shutdown  | accepted |
 
 Adv intervals are exact, not ranges: Bluefruit's `setInterval(fast, slow)` is not a min/max, and
 with `setFastTimeout(0)` the band advertises at the first value for ever (plus the SoftDevice's
@@ -308,6 +308,14 @@ state, SOS included (it answers a physical action, unlike the autonomous battery
 yields to Test Tone and Find Me, and defers the battery warning. Serial `?` adds
 `usb=present|absent|settling usb_chimes=<since boot> usb_marker_ms=<last commit>
 reset_reason=0x…` (0 = power-on/brown-out).
+
+**INJECT chime (2026-12-15, user request):** entering INJECT plays **one** beep, leaving it
+plays **two** (100 ms ON / 100 ms OFF), and buzzer builds stay silent for the rest of INJECT. This
+replaced the continuous 10 Hz strobe, which beeped non-stop for the whole injection. The exit
+chime plays on every way out: identity saved, Cancel (`CMD_STANDBY`), the 10-min timeout, and
+SOS. `apply_state()` feeds each real state change to `HRM-InjectChime.h`; re-applying the same
+state (an advert refresh) stays silent. It yields to Test Tone, Find Me and the USB chime, and
+defers the battery warning. The dev-LED build keeps its strobe as the INJECT indicator.
 
 The default development build renders feedback on the onboard LED. The `band_nrf52_piezo`
 PlatformIO environment defines `BAND_PIEZO_PIN`; `BOARD_SOTERIA_A` selects the same path for Rev A.
